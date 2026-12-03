@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Session cleanup",
+    "description": "Purge sessions (log, projection cache, workspace accounting, temp outputs, subagent cascade) or redact secrets inside session logs in place; grouped by workspace in Settings."
+  }
+}

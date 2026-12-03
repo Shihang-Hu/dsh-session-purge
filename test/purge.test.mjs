@@ -1326,3 +1326,236 @@ test('purgeWorkspace rejects a malformed workspace id', async () => {
   await assert.rejects(() => core.purgeWorkspace(ctx, HOME, ''), /workspaceId 不合法/)
   await assert.rejects(() => core.purgeWorkspace(ctx, HOME, 'bad\nid'), /workspaceId 不合法/)
 })
+
+// --- added after the initial 48 -------------------------------------------------
+
+test('delete refuses a host log location inside the sessions root but outside the located directory', async () => {
+  await buildHome({
+    sessions: [{ id: LONE }],
+    workspaceState: { global: { archivedSessionIds: [], pinnedSessionIds: [] }, tables: { workspaces: {} } },
+  })
+  const graph = makeGraph([{ id: LONE, origin: 'human' }])
+  const sessionPersistence = {
+    ...graph.sessionPersistence,
+    // Inside `<home>/sessions`, but in a different project bucket: the second
+    // fail-closed guard must refuse instead of cleaning the accounting while
+    // the real log stays put (the existing case only covers a root-outside path).
+    stat: async () => ({
+      header: { id: LONE },
+      location: { kind: 'jsonl', path: join(HOME, 'sessions', '--other-project--', LONE, 'session.v4.jsonl.zstd') },
+    }),
+  }
+  const ctx = makeCtx({ ...graph, sessionPersistence })
+
+  await assert.rejects(
+    () => core.purgeTree(ctx, HOME, LONE),
+    (error) => error.status === 503 && /无法定位会话日志所在目录/.test(error.message),
+  )
+  assert.equal(await exists(sessionDir(LONE)), true)
+  assert.equal(await exists(projFile(LONE)), true)
+  assert.deepEqual(ctx.emitted, [])
+})
+
+test('a write-back that reads back different bytes rolls back from the backup', async (t) => {
+  const zlib = await import('node:zlib')
+  if (typeof zlib.zstdCompressSync !== 'function' || typeof zlib.zstdDecompressSync !== 'function') {
+    t.skip('runtime has no zstd support')
+    return
+  }
+  await buildHome({
+    sessions: [],
+    workspaceState: { global: { archivedSessionIds: [], pinnedSessionIds: [] }, tables: { workspaces: {} } },
+  })
+  const secret = 's3cret-value-EXAMPLE'
+  const dir = sessionDir(LONE)
+  await mkdir(dir, { recursive: true })
+  const logFile = join(dir, 'session.v4.jsonl.zstd')
+  const original = zlib.zstdCompressSync(Buffer.from(`${JSON.stringify({ n: 1, t: `key ${secret} end` })}\n`, 'utf8'))
+  await writeFile(logFile, original)
+  const backup = `${logFile}.dsh-session-purge.bak`
+
+  const fsp = await import('node:fs/promises')
+  let writeCount = 0
+  const io = {
+    readFile: (path) => fsp.readFile(path),
+    // The second write is the redacted log: succeed at the syscall but drop the
+    // replacement, so the post-write READ-BACK check (not the write) must fail.
+    writeFile: async (path, data) => {
+      writeCount++
+      return fsp.writeFile(path, writeCount === 2 ? original : data)
+    },
+    rename: (from, to) => fsp.rename(from, to),
+    rm: (path, options) => fsp.rm(path, options),
+  }
+
+  try {
+    await assert.rejects(
+      () => core.redactLogFile(logFile, { secrets: [secret], prefixes: [] }, io),
+      (error) => /写回校验失败/.test(error.message),
+    )
+    assert.equal(writeCount, 2)
+    assert.deepEqual(await readFile(logFile), original, 'the backup rollback must restore the original log')
+    assert.equal(await exists(backup), false, 'the rollback consumes the backup')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('a corrupt tombstone is reported and kept for a retry', async () => {
+  await buildHome({ sessions: [], workspaceState: { global: {}, tables: { workspaces: {} } } })
+  const tombstoneFile = core.tombstonesPath(HOME)
+  await mkdir(dirname(tombstoneFile), { recursive: true })
+  await writeFile(tombstoneFile, '{not json')
+
+  const direct = await core.reapTombstones(makeCtx(makeGraph([])), HOME, Date.now() + 1000)
+  assert.equal(direct.retry, true)
+  assert.ok(direct.problems.length > 0)
+  // readTombstones() returns `entries: []` alongside the parse error, so
+  // `remaining` counts resolvable entries (0 here); `retry` is what keeps the
+  // file alive instead of silently dropping the only record of the residue.
+  assert.equal(direct.remaining, 0)
+  assert.equal(await exists(tombstoneFile), true, 'a tombstone that cannot be parsed must not be discarded')
+  assert.deepEqual((await core.readTombstones(HOME)).entries, [])
+
+  // The list route must surface the same retry state instead of reporting clean.
+  const routes = []
+  const connection = { fetch: { register: (route) => { routes.push(route); return () => {} } } }
+  const scope = { connection, effect: (fn) => { fn() } }
+  applyPlugin({
+    get: (name) => (name === 'dshHomePath' ? () => HOME : undefined),
+    inject: (names, callback) => callback(scope),
+  })
+  const list = routes.find((route) => route.path === '/api/session-purge/list')
+  const response = await list.fetch(new Request('http://127.0.0.1/api/session-purge/list'))
+  const payload = await response.json()
+  assert.equal(response.status, 200)
+  assert.equal(payload.housekeeping.retry, true)
+  assert.ok(payload.housekeeping.problems.length > 0)
+  assert.equal(payload.housekeeping.remaining, 0)
+  assert.equal(await exists(tombstoneFile), true)
+})
+
+test('deferred cleanup survives an instance with no session services and completes on retry', async () => {
+  await buildHome({
+    sessions: [{ id: LONE, dirs: false }],
+    workspaceState: { global: { archivedSessionIds: [], pinnedSessionIds: [] }, tables: { workspaces: {} } },
+  })
+  await core.writeTombstones(HOME, [{ id: LONE, deletedAt: 1 }])
+
+  const notReady = await core.reapTombstones(makeCtx({}), HOME, Date.now() + 1000)
+  assert.equal(notReady.retry, true)
+  assert.ok(notReady.remaining > 0)
+  assert.ok(notReady.problems.some((problem) => /会话服务尚未就绪/.test(problem)))
+  assert.equal(await exists(core.tombstonesPath(HOME)), true)
+  assert.equal(await exists(projFile(LONE)), true)
+
+  const ready = await core.reapTombstones(
+    makeCtx(makeGraph([{ id: LONE, origin: 'human', live: false }])),
+    HOME,
+    Date.now() + 1000,
+  )
+  assert.equal(ready.cleaned, 1)
+  assert.equal(ready.removed, 1)
+  assert.equal(ready.remaining, 0)
+  assert.equal(await exists(projFile(LONE)), false, 'the cache-only residue must be reaped on retry')
+  assert.equal(await exists(core.tombstonesPath(HOME)), false)
+})
+
+test('the routes reject malformed bodies with 400 and a reason', async () => {
+  await buildHome({ sessions: [], workspaceState: { global: {}, tables: { workspaces: {} } } })
+  const routes = []
+  const connection = { fetch: { register: (route) => { routes.push(route); return () => {} } } }
+  const scope = { connection, effect: (fn) => { fn() } }
+  applyPlugin({
+    get: (name) => (name === 'dshHomePath' ? () => HOME : undefined),
+    inject: (names, callback) => callback(scope),
+  })
+  const post = (path, body) => routes
+    .find((route) => route.path === path)
+    .fetch(new Request(`http://127.0.0.1${path}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body,
+    }))
+  const expect400 = async (path, body, reason) => {
+    const response = await post(path, body)
+    const payload = await response.json()
+    assert.equal(response.status, 400, `${path} <- ${String(body)}`)
+    assert.equal(payload.ok, false)
+    assert.match(payload.reason, reason)
+  }
+
+  await expect400('/api/session-purge/delete', '{oops', /请求体不是合法 JSON/)
+  await expect400('/api/session-purge/delete', '{}', /sessionId 必填/)
+  await expect400('/api/session-purge/delete', JSON.stringify({ sessionId: 'session-../../evil' }), /会话 id 不合法/)
+  await expect400('/api/session-purge/delete-workspace', JSON.stringify({}), /workspaceId 必填/)
+  await expect400('/api/session-purge/delete-workspace', JSON.stringify({ workspaceId: 'ws\n1' }), /workspaceId 不合法/)
+  await expect400('/api/session-purge/delete-workspace', JSON.stringify({ workspaceId: 'x'.repeat(201) }), /workspaceId 不合法/)
+  await expect400('/api/session-purge/redact', undefined, /请求体不是合法 JSON/)
+  await expect400('/api/session-purge/redact', '{}', /sessionId 必填/)
+  await expect400('/api/session-purge/redact', JSON.stringify({ sessionId: LONE }), /至少提供一项/)
+})
+
+test('purgeTree removes the same session id from every project bucket', async () => {
+  await buildHome({
+    sessions: [{ id: LONE, bytes: 2048 }],
+    workspaceState: { global: { archivedSessionIds: [], pinnedSessionIds: [] }, tables: { workspaces: {} } },
+  })
+  const second = join(HOME, 'sessions', '--second-project--', LONE)
+  await mkdir(second, { recursive: true })
+  await writeFile(join(second, 'session.v4.jsonl.zstd'), Buffer.from('y'.repeat(1024)))
+  const ctx = makeCtx(makeGraph([{ id: LONE, origin: 'human' }]))
+
+  const report = await core.purgeTree(ctx, HOME, LONE)
+
+  assert.deepEqual(report.deleted, [LONE])
+  assert.equal(report.existed, true)
+  assert.ok(report.freedBytes >= 2048 + 1024, `freedBytes=${report.freedBytes}`)
+  assert.equal(await exists(sessionDir(LONE)), false)
+  assert.equal(await exists(second), false)
+  assert.equal(await exists(projFile(LONE)), false)
+})
+
+test('listSessions falls back to the live session store without sessionQuery', async () => {
+  await buildHome({
+    sessions: [{ id: LONE }],
+    workspaceState: { global: {}, tables: { workspaces: {} } },
+  })
+  // No sessionQuery / sessionPersistence: the legacy `sessions.list()` path is
+  // the only enumeration source, and its rows must still be marked live.
+  const legacySessions = {
+    list: () => [{ header: { id: LONE, origin: 'human', createdAt: 7 } }],
+  }
+
+  const rows = await core.listSessions(makeCtx({ sessions: legacySessions }), HOME)
+
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0].id, LONE)
+  assert.equal(rows[0].open, true)
+  assert.equal(rows[0].headered, true)
+  assert.equal(rows[0].exists, true)
+})
+
+test('the list route reaps deferred residue only once per plugin instance', async () => {
+  await buildHome({ sessions: [], workspaceState: { global: {}, tables: { workspaces: {} } } })
+  const routes = []
+  const connection = { fetch: { register: (route) => { routes.push(route); return () => {} } } }
+  const scope = { connection, effect: (fn) => { fn() } }
+  applyPlugin({
+    get: (name) => (name === 'dshHomePath' ? () => HOME : undefined),
+    inject: (names, callback) => callback(scope),
+  })
+  const list = routes.find((route) => route.path === '/api/session-purge/list')
+
+  const first = await list.fetch(new Request('http://127.0.0.1/api/session-purge/list'))
+  const firstPayload = await first.json()
+  assert.equal(first.status, 200)
+  assert.notEqual(firstPayload.housekeeping, null)
+  assert.equal(firstPayload.housekeeping.retry, false)
+
+  const second = await list.fetch(new Request('http://127.0.0.1/api/session-purge/list'))
+  const secondPayload = await second.json()
+  assert.equal(second.status, 200)
+  assert.equal(secondPayload.housekeeping, null, 'housekeeping runs at most once per plugin instance')
+  assert.deepEqual(secondPayload.sessions, [])
+})

@@ -4,7 +4,7 @@
 
 > [!IMPORTANT]
 > 社区第三方插件，与 DeepSeek 官方无隶属关系；触点均为 Harness 内部实现面（非文档化 API）。
-> 兼容基线：`@deepseek-ai/dsh-desktop` **0.2.2-rc.2**（Windows x64，nightly 渠道；0.2.1-rc.3/rc.5 于 2026-10-26/30 逐触点审计；0.2.2-rc.2 于 2026-11-12 复核 `sessionQuery`/`connection.fetch` 触点，删除/脱敏未在真机重跑）。nightly 更新可能**静默破坏兼容**——升级 DSH 后先运行 `node --test test/purge.test.mjs`（应 48/48）。
+> 兼容基线：`@deepseek-ai/dsh-desktop` **0.2.2-rc.5**（Windows x64，nightly 渠道；0.2.1-rc.3/rc.5 于 2026-10-26/30 逐触点审计；0.2.2-rc.2 于 2026-11-12 复核；0.2.2-rc.5 于 2026-12-04 逐触点复核 `sessionQuery`/`connection.fetch`/`sessions`/`sessionPersistence`/`storageDomain`/`workspaceRegistry`/`agents`/客户端槽位/主题 token，未发现破坏性漂移；删除与脱敏未在 rc.5 上重新真机触发）。nightly 更新可能**静默破坏兼容**——升级 DSH 后先运行 `node --test test/purge.test.mjs`（应 56/56）。
 
 > [!WARNING]
 > **删除即永久，无回收站**；脱敏只改写本地日志文件，**不能替代密钥轮换**。
@@ -20,7 +20,7 @@
 |---|---|
 | 设置 → **会话清理** | 按工作区分组的会话列表，组头默认全部收起（搜索时自动展开）；单会话删除（同一位置点击两次确认；Esc、10 秒超时，或点击其它按钮/空白处撤防）、脱敏对话框、「删除工作区」（组头固定位置两次点击；成员运行中整体 409 拒绝；部分失败保留工作区并逐条报告）、搜索与"仅缓存记账"筛选；无 header 的纯磁盘目录也会列出（标记「仅磁盘日志」）。上次删除后残留的缓存记账会在下次打开面板时自动收尾，不再需要第二次手动删除 |
 
-面板顶部有「会话清理」标题、单行说明与分隔线。状态颜色：红=删除/armed，蓝=运行中，琥珀=仅缓存/仅磁盘残留，灰=归档/驻留/元信息。会话行操作区提供独立的「复制 ID」按钮（成功后原地显示「已复制」），删除按钮固定在最右。删除结果以底部居中固定通知显示（释放字节、级联数、临时清扫摘要、驻留提示），不参与列表布局、不会推动滚动位置，可点 × 或按 Esc 关闭，15 秒后自动消失；脱敏完成视图列出帧数与替换数。脱敏对话框配色全部取宿主主题 token，跟随深浅色。
+面板顶部有「会话清理」标题、单行说明与分隔线。状态颜色：红=删除/armed，蓝=运行中，琥珀=仅缓存/仅磁盘残留，灰=归档/驻留/元信息。会话行操作区提供独立的「复制 ID」按钮（成功后原地显示「已复制」），删除按钮固定在最右。删除结果以底部居中固定通知显示（释放字节、级联数与深度截断、临时清扫摘要与预算上限、驻留与延迟收尾提示），不参与列表布局、不会推动滚动位置，可点 × 或按 Esc 关闭，15 秒后自动消失；脱敏完成视图列出帧数与替换数。脱敏对话框配色全部取宿主主题 token，跟随深浅色；请求等待期间可点「取消等待」放弃客户端等待（宿主可能仍在后台执行，随后需刷新列表确认结果）。
 
 ## 页面布局重置
 
@@ -77,16 +77,18 @@ dsh-session-purge/
 ├── cordis.patch.yml      # bundle 层：向 profile 插入插件行
 ├── lib/index.js          # 宿主半：删除/脱敏管线 + 四个认证 Fetch 路由
 ├── lib/client.js         # 客户端半：设置面板 / 脱敏对话框
+├── locale/{en,zh}.json   # 插件管理器的标题/描述元数据
+├── icon.svg              # 插件管理器图标
 └── test/purge.test.mjs   # 单元测试（假 ctx + 临时 DSH home）
 ```
 
 四个路由注册在 `ctx.connection.fetch`，由 DSH 统一执行 Host/Origin 校验、浏览器/API Peer 认证，并且只允许 owner Peer 调用；插件不再维护自己的 loopback/Origin 判断。
 
 ```
-GET  /api/session-purge/list             → { ok, sessions: [...], housekeeping }（行含 workspaceId / workspace / headered；housekeeping 报告本次自动收尾的 cleaned / removed / remaining / problems，removed 是实际清掉残留的条数）
-POST /api/session-purge/delete           → { sessionId } → { ok, deleted[], freedBytes, projRows, wsRefs, tempSweep[], tempSweepTotal, live[], descendants[], cascadeTruncated, existed }
-POST /api/session-purge/delete-workspace → { workspaceId } → { ok, workspaceId, workspaceTitle, deleted[], failures[], freedBytes, projRows, wsRefs, tempSweep[], tempSweepTotal, workspaceRecordDeleted, cascadeTruncated }
-POST /api/session-purge/redact           → { sessionId, secrets?, prefixes? } → { ok, files[], totalReplacements, backupsResidual, failures }
+GET  /api/session-purge/list             → { ok, sessions: [...], housekeeping }（行含 workspaceId / workspace / headered；housekeeping 报告本次自动收尾的 checked / cleaned / removed / remaining / problems / retry，removed 是实际清掉残留的条数，retry 表示下次 /list 会再试）
+POST /api/session-purge/delete           → { sessionId } → { ok, sessionId, deleted[], freedBytes, projRows, wsRefs, tempSweep[], tempSweepTotal, live[], descendants[], cascadeTruncated, existed }；延迟收尾记录写入失败时另带 tombstoneError
+POST /api/session-purge/delete-workspace → { workspaceId } → { ok, sessionId (=workspaceId), workspaceId, workspaceTitle, deleted[], failures[], freedBytes, projRows, wsRefs, tempSweep[], tempSweepTotal, live[], workspaceRecordDeleted, cascadeTruncated }；部分失败时不删工作区记录，延迟收尾记录失败时另带 tombstoneError
+POST /api/session-purge/redact           → { sessionId, secrets?, prefixes? } → { ok, sessionId, files[], changedFiles, totalReplacements, backupsResidual, failures }
 ```
 
 ## 安装（会修改 DSH profile）
@@ -101,7 +103,9 @@ POST /api/session-purge/redact           → { sessionId, secrets?, prefixes? } 
 node --test test/purge.test.mjs
 ```
 
-当前 **48/48**（Node 24.21；脱敏用例在无 zstd 的运行时跳过，但 DSH 0.2.2 基线要求 Node ≥ 24.9）。
+当前 **56/56**（Node 24.21；脱敏用例在无 zstd 的运行时跳过，但 DSH 0.2.2 基线要求 Node ≥ 24.9）。
+
+> `files` 白名单不含 `test/`：通过 npm / github 依赖安装的副本只有运行时文件。升级后的自检请在仓库 clone（或本工作区）中运行。
 
 ## 已知限制（如实）
 
@@ -111,6 +115,6 @@ node --test test/purge.test.mjs
 - 子代理不在面板列出（清理依赖主会话级联）；对话页的子代理家族条目是父日志的派生投影，删除后界面残留到重建（磁盘与记账已净）；无 header 的孤儿子代理会以「仅磁盘日志」行列出，可单独删除，但无法按父级级联；
 - 驻留会话删除后：宿主仍持代理对象则保守跳过，客户端提示"宿主仍驻留该会话，彻底消失需重启客户端"；幽灵行留到下次重启，重启后的首次面板加载会自动收尾（前提是该次删除已成功并写入 tombstone）；
 - Electron 渲染缓存可能短期保留已渲染内容（推断，未端到端验证）；
-- 端到端验证：0.2.0-rc.2 真机验证三个路由与两个入口；0.2.1-rc.3 起为逐触点静态审计（2026-10-26）；0.2.2-rc.1 于 2026-11-09 复核宿主触点并实测 list 路由；0.2.2-rc.2 于 2026-11-12 复核 `sessionQuery`/`connection.fetch` 触点，重启后带认证 cookie 实测 `/api/session-purge/list` 200（9 条）与无效 delete body 400；删除/脱敏与"运行中拒绝"等守卫未在真实数据上重新触发。
+- 端到端验证：0.2.0-rc.2 真机验证三个路由与两个入口；0.2.1-rc.3 起为逐触点静态审计（2026-10-26）；0.2.2-rc.1 于 2026-11-09 复核宿主触点并实测 list 路由；0.2.2-rc.2 于 2026-11-12 复核 `sessionQuery`/`connection.fetch` 触点，重启后带认证 cookie 实测 `/api/session-purge/list` 200（9 条）与无效 delete body 400；0.2.2-rc.5 于 2026-12-04 对照安装副本源码逐触点复核（未真机重跑删除/脱敏；该版本上已有删除成功并写入 tombstone 的旁证，但守卫与脱敏未复测）。
 
 变更历史见 [CHANGELOG.md](CHANGELOG.md)（自 0.3.4 起记录）。

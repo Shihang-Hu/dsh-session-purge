@@ -441,9 +441,10 @@ test('a cascade sweeps the temp tree exactly once for the whole tree', async () 
   await mkdir(join(tmp, 'dsh-spill-GC'), { recursive: true })
   await writeFile(join(tmp, 'dsh-spill-GC', 'out.txt'), `grandchild ${GRANDCHILD} output`)
 
-  const previous = process.env.TEMP
-  process.env.TEMP = tmp // tmpdir() reads TEMP on Windows, TMPDIR elsewhere
-  process.env.TMPDIR = tmp
+  const previousTemp = process.env.TEMP
+  const previousTmpdir = process.env.TMPDIR
+  process.env.TEMP = tmp // tmpdir() reads TEMP on Windows
+  process.env.TMPDIR = tmp // ...and TMPDIR elsewhere
   try {
     const ctx = makeCtx({
       ...makeGraph([
@@ -468,8 +469,10 @@ test('a cascade sweeps the temp tree exactly once for the whole tree', async () 
     assert.equal(await exists(join(tmp, 'dsh-spill-C')), false)
     assert.equal(await exists(join(tmp, 'dsh-spill-GC')), false)
   } finally {
-    process.env.TEMP = previous
-    if (previous === undefined) delete process.env.TEMP
+    process.env.TEMP = previousTemp
+    if (previousTemp === undefined) delete process.env.TEMP
+    process.env.TMPDIR = previousTmpdir
+    if (previousTmpdir === undefined) delete process.env.TMPDIR
     await rm(tmp, { recursive: true, force: true })
   }
 })

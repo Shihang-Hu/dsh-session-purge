@@ -1,0 +1,43 @@
+# Repository self-check: runs on every push to main and on every pull request.
+# The plugin is installed from this repository (not from npm), so a broken
+# bundle, a packaging whitelist mistake or an out-of-sync version is shipped
+# directly to the profile unless it is caught here.
+name: self-check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: self-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Syntax check
+        run: npm run check
+      - name: Package and documentation self-check
+        run: npm run self-check
+      - name: Unit tests
+        run: npm test
+      - name: Inspect the publishable tarball
+        run: npm pack --dry-run

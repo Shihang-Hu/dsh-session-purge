@@ -1,10 +1,12 @@
 # dsh-session-purge
 
+[![self-check](https://github.com/Shihang-Hu/dsh-session-purge/actions/workflows/self-check.yml/badge.svg?branch=main)](https://github.com/Shihang-Hu/dsh-session-purge/actions/workflows/self-check.yml)
+
 [English](README.en.md) | 简体中文
 
 > [!IMPORTANT]
 > 社区第三方插件，与 DeepSeek 官方无隶属关系；触点均为 Harness 内部实现面（非文档化 API）。
-> 兼容基线：`@deepseek-ai/dsh-desktop` **0.2.2-rc.5**（Windows x64，nightly 渠道；0.2.1-rc.3/rc.5 于 2026-10-26/30 逐触点审计；0.2.2-rc.2 于 2026-11-12 复核；0.2.2-rc.5 于 2026-12-04 逐触点复核 `sessionQuery`/`connection.fetch`/`sessions`/`sessionPersistence`/`storageDomain`/`workspaceRegistry`/`agents`/客户端槽位/主题 token，未发现破坏性漂移；删除与脱敏未在 rc.5 上重新真机触发）。nightly 更新可能**静默破坏兼容**——升级 DSH 后先运行 `node --test test/purge.test.mjs`（应 56/56）。
+> 兼容基线：`@deepseek-ai/dsh-desktop` **0.2.2-rc.5**（Windows x64，nightly 渠道；0.2.1-rc.3/rc.5 于 2026-10-26/30 逐触点审计；0.2.2-rc.2 于 2026-11-12 复核；0.2.2-rc.5 于 2026-12-04 逐触点复核 `sessionQuery`/`connection.fetch`/`sessions`/`sessionPersistence`/`storageDomain`/`workspaceRegistry`/`agents`/客户端槽位/主题 token，未发现破坏性漂移；删除与脱敏未在 rc.5 上重新真机触发）。nightly 更新可能**静默破坏兼容**——升级 DSH 后先运行 `npm test`（应 65/65）。
 
 > [!WARNING]
 > **删除即永久，无回收站**；脱敏只改写本地日志文件，**不能替代密钥轮换**。
@@ -99,11 +101,15 @@ POST /api/session-purge/redact           → { sessionId, secrets?, prefixes? } 
 
 ## 测试
 
-```powershell
-node --test test/purge.test.mjs
+GitHub Actions 在 **push 到 `main`** 与 **pull request** 上自动运行自检（Ubuntu + Windows × Node 24）：语法检查、包表面/元数据/文档一致性自检、完整运行时测试与 `npm pack --dry-run`；徽章见页首。
+
+本地等价命令（仓库 clone，Node ≥ 24.9）：
+
+```bash
+npm run verify   # check + self-check + test
 ```
 
-当前 **56/56**（Node 24.21；脱敏用例在无 zstd 的运行时跳过，但 DSH 0.2.2 基线要求 Node ≥ 24.9）。
+当前 **65/65**（Node 24.21；脱敏用例在无 zstd 的运行时跳过，但 DSH 0.2.2 基线要求 Node ≥ 24.9）。`test/purge.test.mjs` 覆盖宿主删除/脱敏流水线，`test/client.test.mjs` 覆盖客户端 bundle 契约与纯函数（不依赖 DOM 与渲染器）。
 
 > `files` 白名单不含 `test/`：通过 npm / github 依赖安装的副本只有运行时文件。升级后的自检请在仓库 clone（或本工作区）中运行。
 

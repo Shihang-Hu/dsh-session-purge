@@ -29,6 +29,13 @@
     "icon.svg"
   ],
   "main": "lib/index.js",
+  "scripts": {
+    "check": "node --check lib/index.js && node --check lib/client.js && node --check test/purge.test.mjs && node --check test/client.test.mjs && node --check scripts/self-check.mjs",
+    "self-check": "node scripts/self-check.mjs",
+    "test": "node --test test/purge.test.mjs test/client.test.mjs",
+    "test:coverage": "node --test --experimental-test-coverage test/purge.test.mjs test/client.test.mjs",
+    "verify": "npm run check && npm run self-check && npm test"
+  },
   "exports": {
     ".": "./lib/index.js",
     "./client": "./lib/client.js",

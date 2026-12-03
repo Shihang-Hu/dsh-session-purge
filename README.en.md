@@ -1,10 +1,12 @@
 # dsh-session-purge
 
+[![self-check](https://github.com/Shihang-Hu/dsh-session-purge/actions/workflows/self-check.yml/badge.svg?branch=main)](https://github.com/Shihang-Hu/dsh-session-purge/actions/workflows/self-check.yml)
+
 English | [简体中文](README.md)
 
 > [!IMPORTANT]
 > Community third-party plugin, not affiliated with DeepSeek. All touchpoints are internal Harness implementation surfaces (undocumented API).
-> Compatibility baseline: `@deepseek-ai/dsh-desktop` **0.2.2-rc.5** (Windows x64, nightly channel; 0.2.1-rc.3/rc.5 touchpoint audits 2026-10-26/30; 0.2.2-rc.2 re-checked 2026-11-12; 0.2.2-rc.5 touchpoints re-checked against the installed build on 2026-12-04 — `sessionQuery`/`connection.fetch`/`sessions`/`sessionPersistence`/`storageDomain`/`workspaceRegistry`/`agents`/client slots/theme tokens, no breaking drift found; delete and redact were not re-run end-to-end on rc.5). Nightly updates may **break compatibility silently** — after upgrading DSH, run `node --test test/purge.test.mjs` (expect 56/56).
+> Compatibility baseline: `@deepseek-ai/dsh-desktop` **0.2.2-rc.5** (Windows x64, nightly channel; 0.2.1-rc.3/rc.5 touchpoint audits 2026-10-26/30; 0.2.2-rc.2 re-checked 2026-11-12; 0.2.2-rc.5 touchpoints re-checked against the installed build on 2026-12-04 — `sessionQuery`/`connection.fetch`/`sessions`/`sessionPersistence`/`storageDomain`/`workspaceRegistry`/`agents`/client slots/theme tokens, no breaking drift found; delete and redact were not re-run end-to-end on rc.5). Nightly updates may **break compatibility silently** — after upgrading DSH, run `npm test` (expect 65/65).
 
 > [!WARNING]
 > **Deletion is permanent; there is no recycle bin.** Redaction only rewrites local log files and is **not a substitute for key rotation**.
@@ -99,11 +101,15 @@ Clone or download this repository (no npm dependencies), then **choose exactly o
 
 ## Tests
 
-```powershell
-node --test test/purge.test.mjs
+GitHub Actions runs the self-check on every **push to `main`** and every **pull request** (Ubuntu + Windows × Node 24): syntax check, package/metadata/documentation self-check, the full runtime test suite, and `npm pack --dry-run`. Status badge at the top.
+
+Local equivalent (repository clone, Node ≥ 24.9):
+
+```bash
+npm run verify   # check + self-check + test
 ```
 
-Currently **56/56** (Node 24.21; runtimes without zstd skip the redaction cases, but the DSH 0.2.2 baseline requires Node ≥ 24.9).
+Currently **65/65** (Node 24.21; runtimes without zstd skip the redaction cases, but the DSH 0.2.2 baseline requires Node ≥ 24.9). `test/purge.test.mjs` covers the host delete/redact pipeline; `test/client.test.mjs` covers the client bundle contract and pure helpers without a DOM or renderer.
 
 > The `files` whitelist excludes `test/`: an installed npm / github dependency carries runtime files only. Run the post-upgrade self-check from a repository clone (or this workspace).
 

@@ -101,7 +101,7 @@ POST /api/session-purge/redact           → { sessionId, secrets?, prefixes? } 
 
 ## 测试
 
-GitHub Actions 在 **push 到 `main`** 与 **pull request** 上自动运行自检（Ubuntu + Windows × Node 24）：语法检查、包表面/元数据/文档一致性自检、完整运行时测试与 `npm pack --dry-run`；徽章见页首。
+GitHub Actions 在**任意分支的 push** 与 **pull request** 上自动运行自检（Ubuntu + Windows × Node 24）：语法检查、包表面/元数据/文档一致性自检、完整运行时测试与 `npm pack --dry-run`；徽章见页首。
 
 本地等价命令（仓库 clone，Node ≥ 24.9）：
 

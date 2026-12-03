@@ -101,7 +101,7 @@ Clone or download this repository (no npm dependencies), then **choose exactly o
 
 ## Tests
 
-GitHub Actions runs the self-check on every **push to `main`** and every **pull request** (Ubuntu + Windows × Node 24): syntax check, package/metadata/documentation self-check, the full runtime test suite, and `npm pack --dry-run`. Status badge at the top.
+GitHub Actions runs the self-check on every **push (any branch)** and every **pull request** (Ubuntu + Windows × Node 24): syntax check, package/metadata/documentation self-check, the full runtime test suite, and `npm pack --dry-run`. Status badge at the top.
 
 Local equivalent (repository clone, Node ≥ 24.9):
 

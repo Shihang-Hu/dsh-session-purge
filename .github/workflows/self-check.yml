@@ -1,4 +1,4 @@
-# Repository self-check: runs on every push to main and on every pull request.
+# Repository self-check: runs on every push (any branch) and on every pull request.
 # The plugin is installed from this repository (not from npm), so a broken
 # bundle, a packaging whitelist mistake or an out-of-sync version is shipped
 # directly to the profile unless it is caught here.
@@ -6,7 +6,6 @@ name: self-check
 
 on:
   push:
-    branches: [main]
   pull_request:
   workflow_dispatch:
 

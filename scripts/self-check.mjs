@@ -92,6 +92,11 @@ const client = await readFile(join(root, 'lib/client.js'), 'utf8')
 expect(client.includes('window.__ModuleLoader__.load('), 'lib/client.js must register itself with the module loader')
 expect(client.includes("id: 'dsh-session-purge'"), 'the client bundle id must match the package name')
 expect(pkg.exports?.['./client'] === './lib/client.js', 'exports "./client" must point at lib/client.js')
+// The archived batch is scoped to the panel dataset, not the searched view; a
+// regression here silently shrinks a destructive batch, which the headless
+// tests cannot see because the scope is chosen inside the component.
+expect(/archivedTargets\(\s*listable\s*\)/.test(client), 'the archived batch must be scoped to the panel dataset (`listableRows`), not the searched view')
+expect(/archivedBatchView,/.test(client) && /listableRows,/.test(client), 'archivedBatchView and listableRows must stay exported through `__internals` for the headless tests')
 
 // --- version and documentation sync -------------------------------------------
 const changelog = await readFile(join(root, 'CHANGELOG.md'), 'utf8')
@@ -114,6 +119,16 @@ for (const readme of ['README.md', 'README.en.md']) {
   for (const value of declared) {
     expect(value === testCount, `${readme} says ${value}/${value} tests, but test/ defines ${testCount}`)
   }
+}
+// The top changelog entry quotes the test delta when it has one; a stale "测试
+// 68→69" would survive the README check, so tie it to the actual count too.
+const changelogTop = changelog.split(/^## /m)[1] ?? ''
+const changelogTopTestCount = changelogTop.match(/测试 \d+→(\d+)/)
+if (changelogTopTestCount) {
+  expect(
+    Number(changelogTopTestCount[1]) === testCount,
+    `CHANGELOG.md top entry says the test suite ends at ${changelogTopTestCount[1]}, but test/ defines ${testCount}`,
+  )
 }
 
 // --- result -------------------------------------------------------------------

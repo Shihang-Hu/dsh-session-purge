@@ -164,7 +164,7 @@ test('an already-gone purge says so instead of reporting freed bytes', () => {
   )
 })
 
-test('a workspace summary distinguishes a missing record from partial failures', () => {
+test('a workspace summary distinguishes a missing record, a kept record and partial failures', () => {
   const { deleteWorkspaceSummary } = loadBundle().plugin.__internals
 
   assert.equal(
@@ -172,16 +172,43 @@ test('a workspace summary distinguishes a missing record from partial failures',
     '工作区「ws-1」不存在或已被删除，未做任何改动',
   )
 
-  const partial = deleteWorkspaceSummary({
+  // The host keeps the workspace record when any member failed to purge, so a
+  // summary that opens with "已删除工作区" would be a lie.
+  const kept = deleteWorkspaceSummary({
     workspaceId: 'ws-1',
     workspaceTitle: '工作区 A',
-    workspaceRecordDeleted: true,
+    workspaceRecordDeleted: false,
     deleted: ['a'],
     failures: [{ sessionId: 'b' }, { sessionId: '' }],
     freedBytes: 1024,
   })
-  assert.match(partial, /^已删除工作区「工作区 A」：1 个会话（释放 1\.0 KB）/)
-  assert.match(partial, /1 个会话删除失败：b（可单独重试删除）$/)
+  assert.match(kept, /^工作区「工作区 A」未删除（记录保留）：已删除 1 个会话（释放 1\.0 KB）；/)
+  assert.match(kept, /1 个会话删除失败：b（可单独重试删除）$/)
+
+  assert.equal(
+    deleteWorkspaceSummary({
+      workspaceId: 'ws-2',
+      workspaceRecordDeleted: false,
+      deleted: [],
+      failures: [{ sessionId: 'x' }],
+    }),
+    '工作区「ws-2」未删除（记录保留）：1 个会话删除失败：x（可单独重试删除）',
+  )
+
+  // Record deleted and members deleted with an explicit list, plus the missing
+  // record with some members still purged; both keep the plain wording.
+  const done = deleteWorkspaceSummary({
+    workspaceId: 'ws-3',
+    workspaceTitle: '工作区 B',
+    workspaceRecordDeleted: true,
+    deleted: ['a', 'b'],
+    freedBytes: 2048,
+  })
+  assert.equal(done, '已删除工作区「工作区 B」：2 个会话（释放 2.0 KB）')
+  assert.match(
+    deleteWorkspaceSummary({ workspaceId: 'ws-4', workspaceRecordDeleted: false, deleted: ['a'] }),
+    /^已删除工作区「ws-4」：1 个会话（释放 0 B）（工作区记录本就不存在）$/,
+  )
 })
 
 test('the archived batch targets the archived rows in list order and skips running ones up front', () => {
@@ -201,6 +228,134 @@ test('the archived batch targets the archived rows in list order and skips runni
   })
   assert.deepEqual(archivedTargets([]), { ids: [], skipped: [], bytes: 0 })
   assert.deepEqual(archivedTargets(null), { ids: [], skipped: [], bytes: 0 })
+})
+
+test('the archived batch scope is the panel dataset, independent of search and the cache filter', () => {
+  const { archivedTargets, listableRows } = loadBundle().plugin.__internals
+  const allRows = [
+    { id: 'main', archived: true, exists: true, sizeBytes: 100 },
+    { id: 'cache', archived: true, exists: false, sizeBytes: 30 },
+    { id: 'parented-sub', origin: 'subagent', parentSession: 'main', archived: true, sizeBytes: 10 },
+    { id: 'orphan-sub', origin: 'subagent', parentSession: 'gone', archived: true, sizeBytes: 20 },
+    { id: 'plain', archived: false },
+  ]
+
+  // Search and the cache-only switch narrow the list, never this dataset: the
+  // panel feeds `listableRows(state.rows)` to the batch, so neither view
+  // filter can shrink the armed scope. Parented subagents stay out (the parent
+  // cascade owns them); orphan subagents are listable and deletable on their
+  // own.
+  assert.deepEqual(listableRows(allRows).map((row) => row.id), ['main', 'cache', 'orphan-sub', 'plain'])
+  assert.deepEqual(archivedTargets(listableRows(allRows)), {
+    ids: ['main', 'cache', 'orphan-sub'],
+    skipped: [],
+    bytes: 150,
+  })
+
+  assert.deepEqual(listableRows(undefined), [])
+  assert.deepEqual(listableRows({}), [])
+})
+
+test('the archived strip wording follows scope, arm and progress without a renderer', () => {
+  const { archivedBatchView } = loadBundle().plugin.__internals
+  const view = (patch) => archivedBatchView({
+    scope: { ids: ['a', 'b'], skipped: [], bytes: 1536 },
+    armed: null,
+    busy: null,
+    ...patch,
+  })
+
+  // Unarmed: the strip reports the whole archived set (deletable + running)
+  // and states that search/filters do not narrow it.
+  assert.deepEqual(view({}), {
+    visible: true,
+    disabled: false,
+    hintWarn: false,
+    label: '删除全部已归档（2）',
+    headline: '全部已归档 2 个会话 · 1.5 KB',
+    hint: '不受搜索与「仅缓存记账」筛选影响',
+    title: '删除面板数据中全部 2 个已归档会话（可释放 1.5 KB），不受搜索与筛选影响；点击两次确认，不可恢复',
+  })
+
+  // Running archived rows are skipped, not asked for; the deletable count is
+  // the label's count while the headline keeps the whole archived total.
+  const mixed = view({ scope: { ids: ['a'], skipped: ['run'], bytes: 1024 } })
+  assert.equal(mixed.label, '删除全部已归档（1）')
+  assert.equal(mixed.headline, '全部已归档 2 个会话 · 1.0 KB')
+  assert.equal(mixed.hint, '不受搜索与「仅缓存记账」筛选影响；其中 1 个运行中，将跳过')
+  assert.equal(mixed.title, '删除面板数据中全部 1 个已归档会话（可释放 1.0 KB；1 个运行中的将跳过），不受搜索与筛选影响；点击两次确认，不可恢复')
+
+  // All archived are running: visible warning, disabled button.
+  assert.deepEqual(view({ scope: { ids: [], skipped: ['r1', 'r2'], bytes: 0 } }), {
+    visible: true,
+    disabled: true,
+    hintWarn: true,
+    label: '暂无可删除',
+    headline: '全部已归档 2 个会话',
+    hint: '2 个已归档会话正在运行，需先停止后再删除',
+    title: '2 个已归档会话正在运行，请先停止后再删除',
+  })
+
+  // Nothing archived: the strip is hidden.
+  const hidden = view({ scope: { ids: [], skipped: [], bytes: 0 } })
+  assert.equal(hidden.visible, false)
+  assert.equal(hidden.disabled, true)
+  assert.equal(hidden.hintWarn, true)
+
+  // Armed: the strip previews the frozen snapshot (size omitted when 0) and
+  // stays executable even if a refresh emptied the live scope meanwhile.
+  const armed = view({ armed: { ids: ['a', 'b'], skipped: [], bytes: 1024 } })
+  assert.equal(armed.label, '确认删除 2 个 · 1.0 KB')
+  assert.equal(armed.headline, '即将永久删除 2 个已归档会话（1.0 KB）')
+  assert.equal(armed.hint, '不可恢复；再点一次确认，Esc / 10 秒后或点击别处取消')
+  assert.equal(armed.disabled, false)
+  const armedEmptyScope = view({ scope: { ids: [], skipped: [], bytes: 0 }, armed: { ids: ['a'], bytes: 0 } })
+  assert.equal(armedEmptyScope.visible, true)
+  assert.equal(armedEmptyScope.disabled, false)
+  assert.equal(armedEmptyScope.label, '确认删除 1 个')
+  assert.equal(armedEmptyScope.headline, '即将永久删除 1 个已归档会话')
+  assert.equal(armedEmptyScope.title, '再次点击确认永久删除；不可恢复（Esc / 10 秒后取消，点击别处撤防）')
+  // The armed snapshot still knows which running rows it skips, so the strip
+  // keeps saying so after the first click.
+  const armedSkipping = view({ armed: { ids: ['a'], skipped: ['run'], bytes: 512 } })
+  assert.equal(armedSkipping.label, '确认删除 1 个 · 512 B')
+  assert.equal(armedSkipping.hint, '不可恢复；再点一次确认，Esc / 10 秒后或点击别处取消；另有 1 个运行中，将跳过')
+
+  // A running batch stays clickable (click = stop after the in-flight request).
+  const busy = view({ busy: { done: 1, total: 3, stopping: false } })
+  assert.equal(busy.label, '删除中 1/3')
+  assert.equal(busy.headline, '正在删除已归档会话…')
+  assert.equal(busy.hint, '再次点击按钮会在当前会话完成后停止')
+  assert.equal(busy.disabled, false)
+  assert.equal(busy.title, '再次点击停止：当前删除完成后不再处理剩余会话')
+  const stopping = view({ busy: { done: 1, total: 3, stopping: true } })
+  assert.equal(stopping.label, '停止中…')
+  assert.equal(stopping.hint, '正在停止：当前会话完成后不再继续')
+  assert.equal(stopping.title, '当前删除完成后停止，不再处理剩余会话')
+
+  // Another delete in flight disables the strip; malformed input never throws.
+  assert.equal(view({ otherBusy: true }).disabled, true)
+  assert.equal(view({ otherBusy: true }).title, '另一个删除操作正在进行，请稍候')
+
+  // A cache-only scope has nothing to free: no "0 B" anywhere.
+  const noBytes = view({ scope: { ids: ['a'], skipped: [], bytes: 0 } })
+  assert.equal(noBytes.label, '删除全部已归档（1）')
+  assert.equal(noBytes.headline, '全部已归档 1 个会话')
+  assert.equal(noBytes.title.includes('0 B'), false)
+
+  // A running batch outranks another busy control: it must stay clickable so
+  // the user can request the stop.
+  assert.equal(view({ busy: { done: 1, total: 2, stopping: false }, otherBusy: true }).disabled, false)
+
+  assert.deepEqual(archivedBatchView(), {
+    visible: false,
+    disabled: true,
+    hintWarn: true,
+    label: '暂无可删除',
+    headline: '全部已归档 0 个会话',
+    hint: '没有已归档的会话',
+    title: '没有已归档的会话',
+  })
 })
 
 test('the archived batch runs one request at a time, judges each id on its own and stops only between requests', async () => {
@@ -324,6 +479,35 @@ test('an archived batch summary counts what was deleted and spells out everythin
     }),
     '已删除 2 个已归档会话（释放 0 B，清扫临时输出 3 个目录（6 个文件）；清扫达到预算上限，可能仍有临时输出残留）',
   )
+})
+
+test('the pure formatting and dialog helpers keep their edge-case behaviour', () => {
+  const { formatBytes, redactFileLine, dialogFacts, lockHint } = loadBundle().plugin.__internals
+
+  assert.equal(formatBytes(0), '0 B')
+  assert.equal(formatBytes(-1), '0 B')
+  assert.equal(formatBytes('nope'), '0 B')
+  assert.equal(formatBytes(999), '999 B')
+  assert.equal(formatBytes(1024), '1.0 KB')
+  assert.equal(formatBytes(1536), '1.5 KB')
+  assert.equal(formatBytes(100 * 1024), '100 KB')
+  assert.equal(formatBytes(2 * 1024 ** 3), '2.0 GB')
+
+  assert.equal(
+    redactFileLine({ file: 'C:\\logs\\a.zstd', changed: true, frames: 3, replacements: { '[REDACTED:abcd…len20]': 2 } }),
+    'a.zstd：3 帧，[REDACTED:abcd…len20] × 2',
+  )
+  assert.equal(redactFileLine({ file: '/tmp/b.zstd', error: 'boom' }), 'b.zstd：失败（boom）')
+  assert.equal(redactFileLine({ file: 'c.zstd', note: '空文件，跳过' }), 'c.zstd：空文件，跳过')
+  assert.equal(redactFileLine({ file: 'd.zstd', replacements: {} }), 'd.zstd：无需改动，无匹配')
+
+  assert.deepEqual(dialogFacts({ sessionId: 's1', title: 't', running: true, open: true }), {
+    sessionId: 's1', title: 't', running: true, open: true,
+  })
+  assert.deepEqual(dialogFacts({}), { sessionId: null, title: null, running: false, open: false })
+  assert.equal(lockHint('删除', { sessionId: null, running: false }), '未能定位该会话，请刷新后重试。')
+  assert.equal(lockHint('脱敏', { sessionId: 's1', running: true }), '该会话正在运行任务，请先停止后再脱敏。')
+  assert.equal(lockHint('删除', { sessionId: 's1', running: false }), null)
 })
 
 test('only subagents whose parent is absent are surfaced as orphans', () => {

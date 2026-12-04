@@ -1,7 +1,7 @@
 {
   "name": "dsh-session-purge",
-  "version": "0.5.27",
-  "description": "DeepSeek Harness maintenance plugin: permanently purge a session (disk log, projection cache, workspace accounting, temp tool outputs, subagent cascade) or redact secrets inside its zstd log in place with the frame layout preserved; plus one-click batch deletion of every archived session and copyable console instructions for resetting the page UI layout. Entry: Settings panel (session cleanup, grouped by workspace).",
+  "version": "0.5.28",
+  "description": "DeepSeek Harness maintenance plugin: permanently purge a session (disk log, projection cache, workspace accounting, temp tool outputs, subagent cascade) or redact secrets inside its zstd log in place with the frame layout preserved; plus batch deletion of every archived session (independent of the current search/filter) and copyable console instructions for resetting the page UI layout. Entry: Settings panel (session cleanup, grouped by workspace).",
   "type": "module",
   "license": "MIT",
   "author": "Shihang Hu",

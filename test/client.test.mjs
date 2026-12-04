@@ -130,6 +130,16 @@ test('the temp-sweep note prefers the deduplicated total and flags a budget stop
     tempSweepNote({ tempSweep: [{ dirs: 1, files: 1, budgetHit: true }] }),
     '，清扫临时输出 1 个目录（1 个文件）；清扫达到预算上限，可能仍有临时输出残留',
   )
+  // Locked/denied directories are leftover residue, not a failed purge: the
+  // note says so and combines with a completed sweep.
+  assert.equal(
+    tempSweepNote({ tempSweepTotal: { dirs: 1, files: 2 }, tempSweepErrors: 3 }),
+    '，清扫临时输出 1 个目录（2 个文件）；3 个临时输出目录未能删除（可能被占用，可稍后手动清理）',
+  )
+  assert.equal(
+    tempSweepNote({ tempSweepErrors: 2 }),
+    '，2 个临时输出目录未能删除（可能被占用，可稍后手动清理）',
+  )
 })
 
 test('a purge summary reports cascade depth, budget stop, residency and tombstone failure', () => {
@@ -478,6 +488,17 @@ test('an archived batch summary counts what was deleted and spells out everythin
       ],
     }),
     '已删除 2 个已归档会话（释放 0 B，清扫临时输出 3 个目录（6 个文件）；清扫达到预算上限，可能仍有临时输出残留）',
+  )
+  // Locked/denied temp directories in individual reports are summed into the
+  // same batch note instead of turning any of the per-item results into a loss.
+  assert.equal(
+    deleteArchivedSummary({
+      deleted: [
+        { sessionId: 'a', report: { freedBytes: 0, tempSweepErrors: 1 } },
+        { sessionId: 'b', report: { freedBytes: 0, tempSweepErrors: 2 } },
+      ],
+    }),
+    '已删除 2 个已归档会话（释放 0 B，3 个临时输出目录未能删除（可能被占用，可稍后手动清理））',
   )
 })
 

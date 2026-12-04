@@ -131,6 +131,10 @@ after(async () => {
 test('idVariants covers both spellings', () => {
   assert.deepEqual(core.idVariants(PARENT), [PARENT, PARENT.slice('session-'.length)])
   assert.deepEqual(core.idVariants('11111111-1111-1111-1111-111111111111'), ['11111111-1111-1111-1111-111111111111', PARENT])
+  // Validation is case-insensitive: the canonical lowercase variants come first
+  // (stores and accounting are case-sensitive), while the exact spelling passed
+  // in is kept last for the on-disk directory index.
+  assert.deepEqual(core.idVariants(PARENT.toUpperCase()), [PARENT, PARENT.slice('session-'.length), PARENT.toUpperCase()])
   assert.equal(core.SESSION_ID_RE.test(PARENT), true)
   assert.equal(core.SESSION_ID_RE.test('not-a-session'), false)
   assert.equal(core.SESSION_ID_RE.test('session-../../etc'), false)
@@ -189,6 +193,32 @@ test('purgeTree surfaces a truncated cascade in the report', async () => {
   assert.equal(report.cascadeTruncated, true)
   assert.equal(report.deleted.length, 9)
   assert.equal(report.deleted.includes('c9'), false)
+})
+
+test('a running intermediate session refuses the whole cascade before any child is deleted', async () => {
+  await buildHome({
+    sessions: [{ id: PARENT }, { id: CHILD_A }, { id: GRANDCHILD }],
+    workspaceState: { global: {}, tables: { workspaces: {} } },
+  })
+  const ctx = makeCtx({
+    ...makeGraph([
+      { id: PARENT, origin: 'human' },
+      { id: CHILD_A, origin: 'subagent', parentSession: PARENT },
+      { id: GRANDCHILD, origin: 'subagent', parentSession: CHILD_A },
+    ]),
+    agents: { get: (id) => (id === CHILD_A ? { status: 'running' } : undefined) },
+  })
+
+  await assert.rejects(
+    () => core.purgeTree(ctx, HOME, PARENT),
+    (error) => error.status === 409 && /正在运行/.test(error.message) && error.message.includes(CHILD_A),
+  )
+  // Deletion normally starts at the deepest node, so without the whole-tree
+  // preflight GRANDCHILD would already be gone when the 409 surfaces.
+  for (const id of [PARENT, CHILD_A, GRANDCHILD]) {
+    assert.equal(await exists(sessionDir(id)), true, `${id} must survive the refused cascade`)
+    assert.equal(await exists(projFile(id)), true, `${id} accounting must survive the refused cascade`)
+  }
 })
 
 test('purgeTree removes logs, projection files, registry refs and notifies (file fallback)', async () => {
@@ -530,6 +560,56 @@ test('one sweep covers every id of a cascade, attributing each directory', async
   assert.equal(await exists(join(tmp, 'dsh-subprocess-PC')), false)
   assert.equal(await exists(join(tmp, 'dsh-subprocess-P')), false)
   assert.equal(await exists(join(tmp, 'dsh-subprocess-C')), false)
+  await rm(tmp, { recursive: true, force: true })
+})
+
+test('a temp directory that cannot be removed is reported instead of failing the purge', async () => {
+  const tmp = join(HOME, 'tmp-locked')
+  await mkdir(join(tmp, 'dsh-subprocess-A'), { recursive: true })
+  await writeFile(join(tmp, 'dsh-subprocess-A', 'out.txt'), `session ${LONE}`)
+  await mkdir(join(tmp, 'dsh-subprocess-B'), { recursive: true })
+  await writeFile(join(tmp, 'dsh-subprocess-B', 'out.txt'), `session ${LONE} again`)
+  // The host cannot stage a locked directory deterministically (Windows may let
+  // go of the handle), so the sweep takes a test-only io seam for `rm`.
+  const io = { rm: async () => { throw Object.assign(new Error('EPERM: resource busy'), { code: 'EPERM' }) } }
+
+  const sweep = await core.sweepTempOutputs(LONE, { tmpRoot: tmp, io })
+  assert.equal(sweep.tempSweepErrors, 2, 'each locked directory is counted once')
+  assert.equal(sweep.dirsTotal, 0, 'a directory that survived is not counted as swept')
+  assert.equal(sweep.sessions.get(LONE).dirs, 0)
+  assert.equal(await exists(join(tmp, 'dsh-subprocess-A')), true)
+
+  // The cascade report carries the count for the client summary; the purge
+  // itself still resolves (no throw).
+  const report = { tempSweep: [] }
+  await core.sweepTreeTempOutputs([LONE], report, { tmpRoot: tmp, io })
+  assert.equal(report.tempSweepErrors, 2)
+  assert.equal(report.tempSweepTotal, undefined)
+  await rm(tmp, { recursive: true, force: true })
+})
+
+test('a completed purge reports a locked temp directory instead of throwing', async () => {
+  await buildHome({
+    sessions: [{ id: LONE }],
+    workspaceState: { global: {}, tables: { workspaces: {} } },
+  })
+  const tmp = join(HOME, 'tmp-purge-locked')
+  await mkdir(join(tmp, 'dsh-spill-X'), { recursive: true })
+  await writeFile(join(tmp, 'dsh-spill-X', 'out.txt'), `session ${LONE}`)
+  const ctx = makeCtx(makeGraph([{ id: LONE, origin: 'human' }]))
+
+  // The sweep option seam reaches the real purgeTree path: before 0.5.29 the
+  // rm rejection here turned a completed purge into a 500 (and lost the route
+  // result); now the report resolves with the residue counted.
+  const report = await core.purgeTree(ctx, HOME, LONE, {
+    tmpRoot: tmp,
+    io: { rm: async () => { throw new Error('EPERM: resource busy') } },
+  })
+
+  assert.deepEqual(report.deleted, [LONE])
+  assert.equal(report.tempSweepErrors, 1)
+  assert.equal(await exists(sessionDir(LONE)), false)
+  assert.equal(await exists(join(tmp, 'dsh-spill-X')), true, 'the locked directory is left for manual cleanup')
   await rm(tmp, { recursive: true, force: true })
 })
 
@@ -1185,6 +1265,29 @@ test('purgeWorkspace refuses up front while a member session is running', async 
   assert.deepEqual(registry.tables.workspaces.ws1.sessionIds, [PARENT, CHILD_A])
 })
 
+test('purgeWorkspace preflights running descendants, not just the member list', async () => {
+  await buildHome({
+    sessions: [{ id: PARENT }, { id: CHILD_A }],
+    workspaceState: { global: {}, tables: { workspaces: { ws1: { sessionIds: [PARENT] } } } },
+  })
+  const ctx = makeCtx({
+    ...makeGraph([
+      { id: PARENT, origin: 'human' },
+      { id: CHILD_A, origin: 'subagent', parentSession: PARENT },
+    ]),
+    agents: { get: (id) => (id === CHILD_A ? { status: 'running' } : undefined) },
+  })
+
+  await assert.rejects(
+    () => core.purgeWorkspace(ctx, HOME, 'ws1'),
+    (error) => error.status === 409 && /正在运行/.test(error.message) && error.message.includes(CHILD_A),
+  )
+  // Nothing of the member tree may be touched before the 409.
+  assert.equal(await exists(sessionDir(PARENT)), true)
+  assert.equal(await exists(sessionDir(CHILD_A)), true)
+  assert.equal(await exists(projFile(PARENT)), true)
+})
+
 test('purgeWorkspace keeps the workspace when a member purge fails', async () => {
   await buildHome({
     sessions: [{ id: PARENT }, { id: LONE }],
@@ -1215,6 +1318,10 @@ test('purgeWorkspace keeps the workspace when a member purge fails', async () =>
   assert.equal(registry.tables.workspaces.ws1.sessionIds.includes(PARENT), false)
   // no record deletion was attempted, so the order list is untouched too
   assert.deepEqual(registry.global.workspaceIds, ['ws1'])
+  // The member deleted before the failure still gets its restart-time cleanup
+  // record: the workspace branch writes tombstones from a finally block.
+  const tombstones = await core.readTombstones(HOME)
+  assert.deepEqual(tombstones.entries.map((entry) => entry.id), [PARENT])
 })
 
 test('purgeWorkspace deletes an empty workspace through the file fallback', async () => {
@@ -1436,6 +1543,26 @@ test('a corrupt tombstone is reported and kept for a retry', async () => {
   assert.ok(payload.housekeeping.problems.length > 0)
   assert.equal(payload.housekeeping.remaining, 0)
   assert.equal(await exists(tombstoneFile), true)
+
+  // Remembering new ids must not overwrite a list that cannot be read: it may
+  // still hold the only record of pending residue.
+  const remembered = await core.rememberTombstones(HOME, [LONE])
+  assert.equal(remembered.recorded, 0)
+  assert.match(remembered.error, /删除记录无法读取/)
+  assert.equal(await readFile(tombstoneFile, 'utf8'), '{not json')
+})
+
+test('tombstone ids are normalised to their canonical lowercase spelling', async () => {
+  await buildHome({ sessions: [], workspaceState: { global: {}, tables: { workspaces: {} } } })
+  await mkdir(dirname(core.tombstonesPath(HOME)), { recursive: true })
+  // A legacy/foreign writer may have used the upper-case spelling the route
+  // validation accepts; the reaper looks ids up in case-sensitive stores.
+  await writeFile(core.tombstonesPath(HOME), JSON.stringify({ version: 1, sessions: [{ id: LONE.toUpperCase(), deletedAt: 1 }] }))
+  assert.deepEqual((await core.readTombstones(HOME)).entries.map((entry) => entry.id), [LONE])
+
+  assert.equal((await core.rememberTombstones(HOME, [CHILD_A.toUpperCase()])).recorded, 1)
+  const after = await core.readTombstones(HOME)
+  assert.deepEqual(after.entries.map((entry) => entry.id).sort(), [LONE, CHILD_A].sort())
 })
 
 test('deferred cleanup survives an instance with no session services and completes on retry', async () => {
@@ -1497,6 +1624,32 @@ test('the routes reject malformed bodies with 400 and a reason', async () => {
   await expect400('/api/session-purge/redact', undefined, /请求体不是合法 JSON/)
   await expect400('/api/session-purge/redact', '{}', /sessionId 必填/)
   await expect400('/api/session-purge/redact', JSON.stringify({ sessionId: LONE }), /至少提供一项/)
+})
+
+test('the delete route normalises an upper-case session id and deletes the canonical session', async () => {
+  await buildHome({
+    sessions: [{ id: LONE }],
+    workspaceState: { global: {}, tables: { workspaces: {} } },
+  })
+  const routes = []
+  const connection = { fetch: { register: (route) => { routes.push(route); return () => {} } } }
+  const scope = { connection, effect: (fn) => { fn() } }
+  applyPlugin({
+    get: (name) => (name === 'dshHomePath' ? () => HOME : undefined),
+    inject: (names, callback) => callback(scope),
+  })
+  const route = routes.find((item) => item.path === '/api/session-purge/delete')
+  const response = await route.fetch(new Request('http://127.0.0.1/api/session-purge/delete', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ sessionId: LONE.toUpperCase() }),
+  }))
+  const payload = await response.json()
+
+  assert.equal(response.status, 200, JSON.stringify(payload))
+  assert.deepEqual(payload.deleted, [LONE], 'the canonical id is what actually gets deleted')
+  assert.equal(await exists(sessionDir(LONE)), false)
+  assert.equal(await exists(projFile(LONE)), false)
 })
 
 test('purgeTree removes the same session id from every project bucket', async () => {

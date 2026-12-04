@@ -184,6 +184,148 @@ test('a workspace summary distinguishes a missing record from partial failures',
   assert.match(partial, /1 个会话删除失败：b（可单独重试删除）$/)
 })
 
+test('the archived batch targets the archived rows in list order and skips running ones up front', () => {
+  const { archivedTargets } = loadBundle().plugin.__internals
+  const rows = [
+    { id: 'live', archived: false, sizeBytes: 999 },
+    { id: 'a', archived: true, sizeBytes: 100 },
+    { id: 'run', archived: true, running: true, sizeBytes: 500 },
+    { id: 'b', archived: true, open: true, sizeBytes: 23 }, // resident is deleted, not skipped
+    { id: 'c', archived: true },
+  ]
+
+  assert.deepEqual(archivedTargets(rows), {
+    ids: ['a', 'b', 'c'],
+    skipped: ['run'],
+    bytes: 123, // the running row's bytes are not part of what will be freed
+  })
+  assert.deepEqual(archivedTargets([]), { ids: [], skipped: [], bytes: 0 })
+  assert.deepEqual(archivedTargets(null), { ids: [], skipped: [], bytes: 0 })
+})
+
+test('the archived batch runs one request at a time, judges each id on its own and stops only between requests', async () => {
+  const { runArchivedPurge } = loadBundle().plugin.__internals
+
+  const order = []
+  let inFlight = 0
+  let peak = 0
+  const post = async (id) => {
+    order.push(id)
+    inFlight += 1
+    peak = Math.max(peak, inFlight)
+    await new Promise((resolve) => setTimeout(resolve, 1))
+    inFlight -= 1
+    if (id === 'b') return { ok: false, error: 'HTTP 409' }
+    if (id === 'c') return { ok: true, payload: { sessionId: 'c', existed: false } }
+    return { ok: true, payload: { sessionId: id, existed: true, freedBytes: 10 } }
+  }
+  const progress = []
+  const outcome = await runArchivedPurge(['a', 'b', 'c', 'd'], {
+    post,
+    onProgress: (done, total) => progress.push([done, total]),
+    shouldStop: () => false,
+  })
+
+  assert.deepEqual(order, ['a', 'b', 'c', 'd'], 'requests are sequential and in list order')
+  assert.equal(peak, 1, 'never more than one delete in flight')
+  assert.deepEqual(progress, [[0, 4], [1, 4], [2, 4], [3, 4]])
+  assert.deepEqual(outcome.deleted.map((item) => item.sessionId), ['a', 'd'], 'a failure does not stop the loop')
+  assert.deepEqual(outcome.failed, [{ sessionId: 'b', error: 'HTTP 409' }])
+  assert.deepEqual(outcome.gone, ['c'], 'existed:false is neither a success nor a failure')
+  assert.equal(outcome.stopped, false)
+  assert.equal(outcome.remaining, 0)
+
+  // A stop requested while the second request is in flight lets that request
+  // finish, then exits before the third: nothing is abandoned client-side.
+  let stop = false
+  const seen = []
+  const stopped = await runArchivedPurge(['a', 'b', 'c'], {
+    post: async (id) => { seen.push(id); stop = id === 'b'; return { ok: true, payload: { existed: true } } },
+    shouldStop: () => stop,
+  })
+  assert.deepEqual(seen, ['a', 'b'])
+  assert.equal(stopped.deleted.length, 2)
+  assert.equal(stopped.stopped, true)
+  assert.equal(stopped.remaining, 1)
+
+  const empty = await runArchivedPurge(undefined, { post: async () => { throw new Error('must not run') } })
+  assert.deepEqual(empty, { deleted: [], gone: [], failed: [], skipped: [], stopped: false, remaining: 0 })
+
+  // A stop before the very first request posts nothing and reports the whole
+  // list as unprocessed.
+  const neverPosted = []
+  const stoppedUpFront = await runArchivedPurge(['a', 'b'], {
+    post: async (id) => { neverPosted.push(id); return { ok: true, payload: {} } },
+    shouldStop: () => true,
+  })
+  assert.deepEqual(neverPosted, [])
+  assert.equal(stoppedUpFront.stopped, true)
+  assert.equal(stoppedUpFront.remaining, 2)
+
+  // Skipped ids travel with the outcome untouched, for the summary.
+  const carried = await runArchivedPurge([], { post: async () => { throw new Error('must not run') }, skipped: ['run'] })
+  assert.deepEqual(carried.skipped, ['run'])
+
+  // A post that resolves to nothing is a failure with a usable reason, never
+  // a crash that would strand the panel in its busy state.
+  const bogus = await runArchivedPurge(['x', 'y'], { post: async (id) => (id === 'x' ? undefined : { ok: true, payload: {} }) })
+  assert.deepEqual(bogus.failed, [{ sessionId: 'x', error: '未知错误' }])
+  assert.deepEqual(bogus.deleted.map((item) => item.sessionId), ['y'])
+})
+
+test('an archived batch summary counts what was deleted and spells out everything that was not', () => {
+  const { deleteArchivedSummary } = loadBundle().plugin.__internals
+
+  const full = deleteArchivedSummary({
+    deleted: [
+      { sessionId: 'a', report: { freedBytes: 1024, descendants: ['x'], tempSweepTotal: { dirs: 2, files: 3 } } },
+      {
+        sessionId: 'b',
+        report: {
+          sessionId: 'b', freedBytes: 2048, cascadeTruncated: true, tempSweepTotal: { dirs: 0, files: 0 },
+          live: [{ sessionId: 'b', flushed: true, evicted: false }], tombstoneError: 'disk full',
+        },
+      },
+    ],
+    gone: ['c', 'd'],
+    skipped: ['e'],
+    failed: [{ sessionId: 'f', error: '该会话正在运行任务' }],
+    stopped: true,
+    remaining: 2,
+  })
+  assert.match(full, /^已删除 2 个已归档会话（释放 3\.0 KB，级联 1 个子代理会话，级联已达深度上限/)
+  assert.match(full, /清扫临时输出 2 个目录（3 个文件）；清扫达到预算上限/)
+  assert.match(full, /宿主仍驻留其中 1 个会话，彻底消失需重启客户端，其中 1 个会话的延迟收尾记录写入失败，下次打开面板可能仍需手动清理残留）/)
+  assert.match(full, /；2 个原本已不存在（已随父会话级联清理或此前已删），未做改动；已停止，剩余 2 个未处理；跳过 1 个运行中：e；1 个删除失败：f（该会话正在运行任务）（可单独重试删除）$/)
+
+  // Nothing deleted: the headline says so instead of "0 个（释放 0 B）".
+  assert.equal(
+    deleteArchivedSummary({ failed: [{ sessionId: 'f', error: 'HTTP 500' }] }),
+    '未删除任何已归档会话；1 个删除失败：f（HTTP 500）（可单独重试删除）',
+  )
+  assert.equal(
+    deleteArchivedSummary({ gone: ['c'] }),
+    '未删除任何已归档会话；1 个原本已不存在（已随父会话级联清理或此前已删），未做改动',
+  )
+  assert.equal(deleteArchivedSummary({}), '未删除任何已归档会话')
+  assert.equal(deleteArchivedSummary(undefined), '未删除任何已归档会话')
+  assert.equal(
+    deleteArchivedSummary({ deleted: [{ sessionId: 'a', report: { freedBytes: 1 } }] }),
+    '已删除 1 个已归档会话（释放 1 B）',
+  )
+  // A host that only reports the per-session sweeps (no deduplicated total) is
+  // summed into the same aggregate, budget stop included.
+  assert.equal(
+    deleteArchivedSummary({
+      deleted: [
+        { sessionId: 'a', report: { freedBytes: 0, tempSweep: [{ dirs: 1, files: 2 }] } },
+        { sessionId: 'b', report: { freedBytes: 0, tempSweep: [{ dirs: 2, files: 4, budgetHit: true }] } },
+      ],
+    }),
+    '已删除 2 个已归档会话（释放 0 B，清扫临时输出 3 个目录（6 个文件）；清扫达到预算上限，可能仍有临时输出残留）',
+  )
+})
+
 test('only subagents whose parent is absent are surfaced as orphans', () => {
   const { isOrphanSubagent } = loadBundle().plugin.__internals
   const knownIds = new Set(['session-parent'])

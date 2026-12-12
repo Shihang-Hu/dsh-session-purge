@@ -34,17 +34,20 @@ const React = {
  * Evaluate the bundle and return its loader entry and plugin export. Each call
  * gets its own `window`/`document`, so route resolution can be checked for a
  * root deployment, a path-prefixed one, and a non-browser environment. A fake
- * `fetch` is injected per call; the real one is used when none is given.
+ * `fetch` is injected per call; the real one is used when none is given. The
+ * `navigator` stub keeps the locale deterministic across CI machines (a bare
+ * Node process would otherwise report the runner's own language).
  */
-function loadBundle({ baseURI = 'http://127.0.0.1:54216/', hasDocument = true, fetchImpl } = {}) {
+function loadBundle({ baseURI = 'http://127.0.0.1:54216/', hasDocument = true, lang, languages = ['zh-CN'], fetchImpl } = {}) {
   let entry = null
   const window = { __ModuleLoader__: { load: (value) => { entry = value } } }
-  const document = hasDocument ? { baseURI } : undefined
+  const document = hasDocument ? { baseURI, documentElement: lang === undefined ? undefined : { lang } } : undefined
+  const navigatorStub = { language: languages[0], languages }
   const run = new Function(
-    'window', 'document', 'URL', 'setTimeout', 'clearTimeout', 'AbortController', 'fetch',
+    'window', 'document', 'URL', 'setTimeout', 'clearTimeout', 'AbortController', 'fetch', 'navigator',
     source,
   )
-  run(window, document, URL, setTimeout, clearTimeout, AbortController, fetchImpl ?? fetch)
+  run(window, document, URL, setTimeout, clearTimeout, AbortController, fetchImpl ?? fetch, navigatorStub)
   assert.notEqual(entry, null, 'the bundle must register itself with the module loader')
   const plugin = entry.factory((id) => {
     if (id === 'react') return React
@@ -603,4 +606,129 @@ test('a workspace delete is blocked by running members hidden by the view', () =
   assert.deepEqual(workspaceRunningState([{ workspaceId: 'w1', running: true }], all, 'w1'), { running: true, hidden: false })
   assert.deepEqual(workspaceRunningState(visible, visible, 'w1'), { running: false, hidden: false })
   assert.deepEqual(workspaceRunningState([], [], 'w2'), { running: false, hidden: false })
+})
+
+test('the panel follows the interface language for copy and summaries', () => {
+  const zh = loadBundle().plugin.__internals
+  const en = loadBundle({ lang: 'en' }).plugin.__internals
+
+  assert.equal(zh.tr('刷新'), '刷新')
+  assert.equal(en.tr('刷新'), 'Refresh')
+  assert.equal(en.tr('会话清理'), 'Session cleanup')
+  assert.equal(en.tr('not a dictionary key'), 'not a dictionary key')
+
+  assert.equal(zh.deleteSummary('s1', { existed: false }), '会话 s1 原本已不存在，未做改动')
+  assert.equal(en.deleteSummary('s1', { existed: false }), 'Session s1 was already gone; nothing was changed')
+  assert.equal(en.tempSweepNote({ tempSweep: [{ dirs: 1, files: 1 }] }), '; swept 1 temp-output directory (1 file)')
+  assert.equal(en.redactFileLine({ file: 'b.zstd', error: 'boom' }), 'b.zstd: failed (boom)')
+  assert.equal(en.archivedBatchView({ scope: { ids: [], skipped: [], bytes: 0 }, armed: null, busy: null }).label, 'Nothing to delete')
+  assert.equal(en.lockHint('脱敏', { sessionId: 's1', running: true }), 'This session is running a task; stop it before you redact.')
+  // Interpolated summaries use the active language's separators, not a
+  // hardcoded Chinese comma, and the row tooltip follows the language too.
+  assert.equal(
+    en.deleteSummary('s2', { freedBytes: 1024, cascadeTruncated: true }),
+    'Deleted s2 (freed 1.0 KB; cascade depth limit reached (deeper subagents may remain))',
+  )
+  assert.equal(en.DYN.en.rowDetail('s1', 'C:/work'), 'id: s1\ncwd: C:/work')
+  assert.equal(zh.DYN.zh.rowDetail('s1', null), 'id：s1')
+})
+
+/** [start, end] offsets of one `const NAME = { ... }` object literal. */
+function blockRange(text, marker) {
+  const start = text.indexOf(marker)
+  assert.notEqual(start, -1, `missing ${marker}`)
+  let depth = 0
+  let index = text.indexOf('{', start)
+  const begin = index
+  for (; index < text.length; index++) {
+    if (text[index] === '{') depth += 1
+    else if (text[index] === '}') {
+      depth -= 1
+      if (depth === 0) return [begin, index]
+    }
+  }
+  throw new Error(`unterminated ${marker}`)
+}
+
+/** Chinese string literals outside `ranges`; comments are skipped like JS. */
+function cjkLiteralsOutside(text, ranges) {
+  const out = []
+  const inside = (pos) => ranges.some(([a, b]) => pos >= a && pos <= b)
+  const record = (value, start) => {
+    if (/[\u4e00-\u9fff]/.test(value) && !inside(start)) out.push(value)
+  }
+  let i = 0
+  while (i < text.length) {
+    const c = text[i]
+    if (c === '/' && text[i + 1] === '/') {
+      const nl = text.indexOf('\n', i)
+      if (nl < 0) break
+      i = nl
+      continue
+    }
+    if (c === '/' && text[i + 1] === '*') {
+      const end = text.indexOf('*/', i + 2)
+      if (end < 0) break
+      i = end + 2
+      continue
+    }
+    if (c === "'" || c === '"') {
+      const quote = c
+      const start = i
+      let j = i + 1
+      let value = ''
+      while (j < text.length) {
+        const d = text[j]
+        if (d === '\\') { value += text[j + 1] ?? ''; j += 2; continue }
+        if (d === quote) break
+        value += d
+        j += 1
+      }
+      record(value, start)
+      i = j + 1
+      continue
+    }
+    if (c === '`') {
+      const start = i
+      let j = i + 1
+      let value = ''
+      while (j < text.length) {
+        const d = text[j]
+        if (d === '\\') { value += text[j + 1] ?? ''; j += 2; continue }
+        if (d === '`') break
+        if (d === '$' && text[j + 1] === '{') {
+          record(value, start)
+          value = ''
+          let depth = 1
+          j += 2
+          while (j < text.length && depth > 0) {
+            const e = text[j]
+            if (e === '{') depth += 1
+            else if (e === '}') depth -= 1
+            else if (e === "'" || e === '"') {
+              const q = e
+              j += 1
+              while (j < text.length && text[j] !== q) { if (text[j] === '\\') j += 1; j += 1 }
+            }
+            j += 1
+          }
+          continue
+        }
+        value += d
+        j += 1
+      }
+      record(value, start)
+      i = j + 1
+      continue
+    }
+    i += 1
+  }
+  return [...new Set(out)]
+}
+
+test('every static Chinese string outside the dictionaries has an English entry', () => {
+  const { plugin } = loadBundle()
+  const ranges = [blockRange(source, 'const EN = {'), blockRange(source, 'const DYN = {')]
+  const missing = cjkLiteralsOutside(source, ranges).filter((text) => !(text in plugin.__internals.EN))
+  assert.deepEqual(missing, [], 'add these Chinese strings to the EN dictionary')
 })

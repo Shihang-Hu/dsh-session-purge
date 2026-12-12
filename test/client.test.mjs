@@ -580,3 +580,27 @@ test('an armed delete on a resident session explains the stale open view', () =>
   assert.equal(note({ open: false }, true), null, 'a closed session needs no warning')
   assert.equal(note(null, true), null)
 })
+
+test('formatTime ignores missing timestamps instead of rendering 1970', () => {
+  const { plugin } = loadBundle()
+  const { formatTime } = plugin.__internals
+
+  assert.equal(formatTime(null), '')
+  assert.equal(formatTime(undefined), '')
+  assert.equal(formatTime(''), '')
+  assert.equal(formatTime('not-a-number'), '')
+  assert.equal(formatTime(0), '')
+  assert.match(formatTime(1797024693428), /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/)
+})
+
+test('a workspace delete is blocked by running members hidden by the view', () => {
+  const { plugin } = loadBundle()
+  const { workspaceRunningState } = plugin.__internals
+  const visible = [{ workspaceId: 'w1', running: false }]
+  const all = [...visible, { workspaceId: 'w1', running: true }]
+
+  assert.deepEqual(workspaceRunningState(visible, all, 'w1'), { running: true, hidden: true })
+  assert.deepEqual(workspaceRunningState([{ workspaceId: 'w1', running: true }], all, 'w1'), { running: true, hidden: false })
+  assert.deepEqual(workspaceRunningState(visible, visible, 'w1'), { running: false, hidden: false })
+  assert.deepEqual(workspaceRunningState([], [], 'w2'), { running: false, hidden: false })
+})

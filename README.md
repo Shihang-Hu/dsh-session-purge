@@ -6,7 +6,7 @@
 
 > [!IMPORTANT]
 > 社区第三方插件，与 DeepSeek 官方无隶属关系；触点均为 Harness 内部实现面（非文档化 API）。
-> 兼容基线：`@deepseek-ai/dsh-desktop` **0.3.0-rc.1**（Windows x64，stable 渠道；0.2.1-rc.3/rc.5 于 2026-10-26/30 逐触点审计；0.2.2-rc.2 于 2026-11-12 复核；0.2.2-rc.5 于 2026-12-04 逐触点复核；0.3.0-rc.1 于 2026-12-13 逐触点复核 `dshHomePath`/`sessionQuery`/`sessions`/`sessionProjectionCache`/`sessionPersistence`/`storageDomain`/`workspaceRegistry`/`agents`/`connection.fetch`/`api-session/removed`/客户端槽位与主题 token，未发现破坏性漂移；真机验证记录见「已知限制」末条）。nightly/alpha 更新可能**静默破坏兼容**——升级 DSH 后先运行 `npm test`（应 **83/83**）。
+> 兼容基线：`@deepseek-ai/dsh-desktop` **0.3.0-rc.1**（Windows x64，stable 渠道；0.2.1-rc.3/rc.5 于 2026-10-26/30 逐触点审计；0.2.2-rc.2 于 2026-11-12 复核；0.2.2-rc.5 于 2026-12-04 逐触点复核；0.3.0-rc.1 于 2026-12-13 逐触点复核 `dshHomePath`/`sessionQuery`/`sessions`/`sessionProjectionCache`/`sessionPersistence`/`storageDomain`/`workspaceRegistry`/`agents`/`connection.fetch`/`api-session/removed`/客户端槽位与主题 token，未发现破坏性漂移；真机验证记录见「已知限制」末条）。nightly/alpha 更新可能**静默破坏兼容**——升级 DSH 后先运行 `npm test`（应 **85/85**）。
 
 > [!WARNING]
 > **删除即永久，无回收站**；脱敏只改写本地日志文件，**不能替代密钥轮换**。
@@ -73,7 +73,7 @@ GitHub Actions 在**任意分支的 push** 与 **pull request** 上自动运行�
 npm run verify   # check + self-check + test
 ```
 
-当前 **83/83**（Node 24.22.3；脱敏用例在无 zstd 的运行时跳过，但 DSH 0.2.2 基线要求 Node ≥ 24.9）。`test/purge.test.mjs` 覆盖宿主删除/脱敏流水线与 0.5.29/0.5.30 用例（级联/工作区运行中预检、TEMP 清扫删除失败计数——`sweepTempOutputs` 与 `purgeTree` 两条路径、tombstone 读失败不覆盖与大写归一、标题优先来源、持久化快照尺寸、无 `status` 的 agent 视为运行中、清扫内容缓存、tombstone 旧路径迁移、路由大小写归一），`test/client.test.mjs` 覆盖客户端 bundle 契约与纯函数（不依赖 DOM 与渲染器），含已归档批量删除的全量范围（搜索/筛选不缩小）、操作条文案矩阵、格式化/对话框辅助函数、临时清扫摘要、顺序执行/请求间停止与摘要、驻留会话删除提示。
+当前 **85/85**（Node 24.22.3；脱敏用例在无 zstd 的运行时跳过，但 DSH 0.2.2 基线要求 Node ≥ 24.9）。`test/purge.test.mjs` 覆盖宿主删除/脱敏流水线与 0.5.29/0.5.30 用例（级联/工作区运行中预检、TEMP 清扫删除失败计数——`sweepTempOutputs` 与 `purgeTree` 两条路径、tombstone 读失败不覆盖与大写归一、标题优先来源、持久化快照尺寸、无 `status` 的 agent 视为运行中、清扫内容缓存、tombstone 旧路径迁移、路由大小写归一），`test/client.test.mjs` 覆盖客户端 bundle 契约与纯函数（不依赖 DOM 与渲染器），含已归档批量删除的全量范围（搜索/筛选不缩小）、操作条文案矩阵、格式化/对话框辅助函数、临时清扫摘要、顺序执行/请求间停止与摘要、驻留会话删除提示、缺省时间与工作区隐藏运行成员。
 
 > `files` 白名单不含 `test/`：通过 npm / github 依赖安装的副本只有运行时文件。升级后的自检请在仓库 clone（或本工作区）中运行。
 

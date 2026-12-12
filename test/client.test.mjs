@@ -570,3 +570,13 @@ test('postJson normalizes success, HTTP rejection, cancellation and timeout outc
   assert.equal(timedOut.timedOut, true)
   assert.match(timedOut.error, /请求超时：宿主 \d+s 内未响应/)
 })
+
+test('an armed delete on a resident session explains the stale open view', () => {
+  const { plugin } = loadBundle()
+  const note = plugin.__internals.armedResidentNote
+
+  assert.equal(note({ open: true }, true), '该会话正在界面中打开；删除后界面可能在刷新或重启客户端前继续显示它')
+  assert.equal(note({ open: true }, false), null, 'the note only appears while the delete is armed')
+  assert.equal(note({ open: false }, true), null, 'a closed session needs no warning')
+  assert.equal(note(null, true), null)
+})

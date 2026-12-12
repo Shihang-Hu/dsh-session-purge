@@ -8,7 +8,7 @@
  */
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -1714,4 +1714,97 @@ test('the list route reaps deferred residue only once per plugin instance', asyn
   assert.equal(second.status, 200)
   assert.equal(secondPayload.housekeeping, null, 'housekeeping runs at most once per plugin instance')
   assert.deepEqual(secondPayload.sessions, [])
+})
+
+test('titles prefer the projection-cache service over the raw domain record', async () => {
+  await buildHome({
+    sessions: [{ id: LONE }, { id: ORPHAN }],
+    workspaceState: { global: {}, tables: { workspaces: {} } },
+  })
+  const storageDomain = makeStorageDomain({ projRows: [LONE, ORPHAN] })
+  const projectionCache = {
+    // The service answers for the session it has a header-backed record for;
+    // a cache-only row has no header and must keep the raw-record fallback.
+    checkpointRowsForHeader: (header) => (header?.id === LONE ? { title: { val: 'SERVICE-TITLE' } } : undefined),
+  }
+  const ctx = makeCtx({ ...makeGraph([{ id: LONE }]), storageDomain, sessionProjectionCache: projectionCache })
+
+  const rows = await core.listSessions(ctx, HOME)
+  const byId = new Map(rows.map((row) => [row.id, row]))
+  assert.equal(byId.get(LONE).title, 'SERVICE-TITLE')
+  assert.equal(byId.get(ORPHAN).title, `T:${ORPHAN}`)
+})
+
+test('listSessions uses persistence-reported sizes and walks only unknown rows', async () => {
+  await buildHome({
+    sessions: [{ id: LONE, bytes: 2048 }, { id: ORPHAN, bytes: 1024 }],
+    workspaceState: { global: {}, tables: { workspaces: {} } },
+  })
+  const graph = makeGraph([{ id: LONE }])
+  // The host reports the stored log size for the session it knows; the
+  // disk-only row has no snapshot and is measured on disk.
+  graph.sessionPersistence = { list: async () => [{ header: { id: LONE }, sizeBytes: 4096 }] }
+  const ctx = makeCtx({ ...graph })
+
+  const rows = await core.listSessions(ctx, HOME)
+  const byId = new Map(rows.map((row) => [row.id, row]))
+  assert.equal(byId.get(LONE).sizeBytes, 4096)
+  assert.equal(byId.get(ORPHAN).sizeBytes, 1024)
+})
+
+test('an agent object without a status property is treated as running', async () => {
+  await buildHome({
+    sessions: [{ id: LONE }],
+    workspaceState: { global: {}, tables: { workspaces: {} } },
+  })
+  // The declared Agent interface carries only `id`; an unknown status must
+  // refuse the delete instead of assuming the session is idle.
+  const ctx = makeCtx({ ...makeGraph([{ id: LONE }]), agents: { get: () => ({}) } })
+
+  await assert.rejects(
+    () => core.purgeTree(ctx, HOME, LONE),
+    (error) => error?.status === 409,
+  )
+  assert.equal(await exists(sessionDir(LONE)), true)
+})
+
+test('repeated sweeps reuse cached file text for unchanged files', async () => {
+  const tmp = join(HOME, 'tmp-cache')
+  await mkdir(join(tmp, 'dsh-spill-UNMATCHED'), { recursive: true })
+  const file = join(tmp, 'dsh-spill-UNMATCHED', 'out.txt')
+  await writeFile(file, 'unrelated output that no session id mentions')
+  // The second-resolution cache guard skips files written moments ago, so age
+  // the fixture past it before asserting the cache hit.
+  const past = new Date(Date.now() - 5000)
+  await utimes(file, past, past)
+
+  let reads = 0
+  const io = {
+    rm: async () => {},
+    readFile: async (path) => {
+      reads++
+      return readFile(path, 'latin1')
+    },
+  }
+  await core.sweepTempOutputs(LONE, { tmpRoot: tmp, io })
+  assert.equal(reads, 1)
+  await core.sweepTempOutputs(LONE, { tmpRoot: tmp, io })
+  assert.equal(reads, 1, 'the unchanged file is served from the sweep cache')
+
+  await rm(tmp, { recursive: true, force: true })
+})
+
+test('a legacy tombstone file moves to the state directory on first read', async () => {
+  await buildHome({ sessions: [], workspaceState: { global: {}, tables: { workspaces: {} } } })
+  const legacy = join(HOME, 'storages', 'dsh-session-purge', 'tombstones.json')
+  await mkdir(dirname(legacy), { recursive: true })
+  await writeFile(legacy, JSON.stringify({ version: 1, sessions: [{ id: LONE, deletedAt: 5 }] }))
+
+  const { entries, file } = await core.readTombstones(HOME)
+
+  assert.equal(entries.length, 1)
+  assert.equal(entries[0].id, LONE)
+  assert.equal(file, join(HOME, 'state', 'dsh-session-purge', 'tombstones.json'))
+  assert.equal(await exists(file), true)
+  assert.equal(await exists(legacy), false, 'the migrated legacy copy is retired')
 })

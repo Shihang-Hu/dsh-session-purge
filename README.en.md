@@ -6,7 +6,7 @@ English | [简体中文](README.md)
 
 > [!IMPORTANT]
 > Community third-party plugin, not affiliated with DeepSeek. All touchpoints are internal Harness implementation surfaces (undocumented API).
-> Compatibility baseline: `@deepseek-ai/dsh-desktop` **0.2.2-rc.5** (Windows x64, nightly channel; 0.2.1-rc.3/rc.5 touchpoint audits 2026-10-26/30; 0.2.2-rc.2 re-checked 2026-11-12; 0.2.2-rc.5 touchpoints re-checked against the installed build on 2026-12-04 — `sessionQuery`/`connection.fetch`/`sessions`/`sessionPersistence`/`storageDomain`/`workspaceRegistry`/`agents`/client slots/theme tokens, no breaking drift found; delete and redact were not re-run end-to-end on rc.5). Nightly updates may **break compatibility silently** — after upgrading DSH, run `npm test` (expect 77/77).
+> Compatibility baseline: `@deepseek-ai/dsh-desktop` **0.3.0-rc.1** (Windows x64, stable channel; 0.2.1-rc.3/rc.5 touchpoint audits 2026-10-26/30; 0.2.2-rc.2 re-checked 2026-11-12; 0.2.2-rc.5 re-checked on 2026-12-04; 0.3.0-rc.1 touchpoints re-checked on 2026-12-13 — `dshHomePath`/`sessionQuery`/`sessions`/`sessionProjectionCache`/`sessionPersistence`/`storageDomain`/`workspaceRegistry`/`agents`/`connection.fetch`/`api-session/removed`/client slots/theme tokens, no breaking drift found; the live record is the last bullet of Known limitations). Nightly/alpha updates may **break compatibility silently** — after upgrading DSH, run `npm test` (expect **83/83**).
 
 > [!WARNING]
 > **Deletion is permanent; there is no recycle bin.** Redaction only rewrites local log files and is **not a substitute for key rotation**.
@@ -41,65 +41,27 @@ Clears the layout whitelist only (prefix matching covers per-session keys); keyb
 
 ## Delete semantics
 
-```
-ctx.get('sessionQuery').listSessions()           → unified live-preferred corpus for sessions/residency/subagent graph (fallback: public store + persistence)
-ctx.get('sessions')                              → live session: flush (resident object evicted when no proxy holds it)
-ctx.get('storageDomain') → 'session_projcache'   → projection cache rows (domain + file, two layers)
-ctx.get('storageDomain') → 'workspace'           → workspace accounting + archived/pinned sets (domain + file, two layers)
-$DSH_HOME/sessions/<projectKey>/<id>/            → on-disk log directory
-%TEMP%/dsh-{subprocess,spill,acl-skill,...}-*    → tool-output directories whose content mentions the session id (attributed sweep)
-header.parentSession === id                      → subagent cascade
-ctx.emit('api-session/removed')                  → notify all clients to refresh
-```
+Summary (the full ordering, guardrails and route fields live in [docs/semantics.en.md](docs/semantics.en.md)):
 
-- Ordering: logs are deleted and verified first, then the accounting (a half-deleted session never falls out of its group); post-verification per layer — anything not cleaned reports an explicit error and can be retried directly;
-- Workspace records go through the harness's `workspaceRegistry.delete()` (pendingMutation protocol: a process that exits mid-delete is completed at next startup); without that service the fallback writes the same marker and rolls the order back when the record write fails;
-- Guardrails: session id must match `session-<uuid>`, a bare uuid, or a bridge id (case-insensitive: the route normalises the request to lowercase, `idVariants` derives lowercase lookup variants and keeps the exact spelling for the on-disk directory index, and tombstones are written lowercase); **running sessions refuse (409)**: a cascade delete and a workspace delete preflight the whole cascade that is about to be deleted (a depth-truncated tail is not deleted anyway; for a workspace, all members' subagent forests) before the first file is removed, so an idle child is never deleted before the refusal; cascade depth cap `MAX_CASCADE_DEPTH = 8`, reported as `cascadeTruncated: true`; resident sessions are allowed (flushed first); paths must stay inside the expected roots; **symlinks always refused**; Node `fs` only, never a shell;
-- Layout guard: before deleting or redacting, the host's `sessionPersistence.stat().location` is cross-checked; a log outside `$DSH_HOME/sessions/`, or not inside a directory about to be removed, is refused with **503** (fail closed instead of cleaning accounting or rewriting a stale file while the real log survives); hosts without that API skip the check;
-- Missing targets stay idempotent: a session returns `ok` with `existed: false` (the client says it was already gone); a workspace reports `workspaceRecordDeleted: false` instead of claiming a record was removed;
-- Disk-only residue: a directory that outlived both its header and its projection row is listed too (`headered: false`, badged "disk log only") and can be deleted on its own; its subagent parentage is unknown;
-- **Deferred residue is reaped automatically**: every successful purge (cascade and workspace members included) records the id in `$DSH_HOME/storages/dsh-session-purge/tombstones.json`. The first `/list` of the next plugin instance re-runs the delete pipeline for those ids — after the shutdown checkpoint that used to recreate the cache row. `deletedAt < instance start` is the process fence: an id deleted by the current process is never reaped by itself, avoiding a race with the checkpoint that follows. The tombstone file is removed once everything is clean (entries written by the current process stay until the next start). A corrupt/unreadable file is **kept untouched** (never overwritten) and reported as `tombstoneError`; a workspace delete records its deleted members from a `finally` block, so a partial failure or a record-delete error cannot lose them. **Residue from deletes made before 0.5.23 has no tombstone and still needs one manual cleanup**; later deletes are automatic;
-- `live[]` entries are `{ sessionId, flushed, evicted, existed }`: `flushed: true && evicted: false` means the host still holds the session, and the client says a restart is needed for it to disappear;
-- The TEMP sweep is **content-attributed** (only directories whose content mentions the id are deleted), bounded by a file-count/byte budget (`budgetHit`); one sweep per cascade, so per-session `tempSweep[].dirs` can sum to more than actually deleted (the client summary uses the deduplicated `tempSweepTotal`). A temp directory that cannot be removed (locked/denied) no longer fails the completed delete: it is counted in `tempSweepErrors` and the client summary says "N temp-output directories could not be removed (locked or denied; clean up manually later)";
-- **"Delete all archived" adds no route**: the client calls `POST /api/session-purge/delete` once per archived id, so tombstoning, cascade, temp sweep and resident handling are exactly the single-session ones; it runs per item, not as a transaction.
+- Sources: `sessionQuery.listSessions()` supplies the session/residency/subagent corpus; titles prefer `sessionProjectionCache` (header-validated) and panel sizes prefer `sessionPersistence.list()` snapshots, so only cache-only and disk-only rows walk their directories; projection rows and workspace accounting are cleared through the `session_projcache` and `workspace` storage domains, with a file-level fallback;
+- Order and guardrails: logs are deleted and verified first, then accounting; running sessions refuse (409, with the whole cascade preflighted for both a session and a workspace), cascade depth cap 8, symlinks always refused, paths confined to the expected roots, and `sessionPersistence.stat().location` cross-checked before delete/redact (a mismatch fails closed with 503);
+- Deferred residue: every successful delete records the id in `$DSH_HOME/state/dsh-session-purge/tombstones.json` (0.5.29 and earlier kept the same file under `storages/`; 0.5.30 migrates it on first read); the next panel load reaps it automatically, so no second manual delete is needed;
+- The TEMP sweep is content-attributed and budget-bounded; repeated deletes reuse a short-TTL content cache (files written within 2 s bypass it); locked directories are counted in `tempSweepErrors` instead of failing a completed delete;
+- "Delete all archived" adds no route: it calls the single-session delete once per id, runs per item, and is not a transaction.
 
 ## Redaction semantics
 
-Frame-by-frame decompress → replace → recompress; frame count and line structure preserved. Backup before write-back, full re-read verification after (content identical + secrets absent + frame count identical); failure rolls back automatically; **the backup is deleted immediately on success**. A failed backup cleanup does not roll back (that would restore plaintext); it reports `backupResidual`/`backupError`, and the completion dialog lists the backup paths that could not be removed. One file failing never interrupts the others.
-
-- `secrets`: full values (6–512 chars, ≤64 items) → masked as `[REDACTED:xxxx…lenNN]` (first 4 chars + total length kept); 6–8 char values leak most of themselves — prefer `prefixes` or key rotation;
-- `prefixes`: known prefixes (4–32 chars of `[A-Za-z0-9_-]`, ≤64 items); prefix kept, the trailing `[A-Za-z0-9_-]` run cleared;
-- Only "running" is refused (409); redacting a session that is **open in the UI** shows a warning (the rewrite touches the log only, so the view may keep stale content) but is not blocked — the host has no window guard and the UI state is unverified;
-- Requires the zlib zstd API of Node ≥ 24.9 (DSH 0.2.2 baseline; redaction no longer has a runtime fallback).
+Summary (the full verification/rollback rules live in [docs/semantics.en.md](docs/semantics.en.md)): frame-by-frame decompress → replace → recompress, preserving the frame count and line structure; backup before write-back, full re-read verification after (identical content + secrets gone + identical frame count), automatic rollback on failure, and **the backup is deleted on success**; `secrets` (full values, masked keeping the first 4 chars and the length) and `prefixes` (prefix kept, the trailing alphanumeric run cleared); only running sessions are refused (409); an open session gets a warning but is not blocked.
 
 ## Layout and interface
 
-```
-dsh-session-purge/
-├── package.json          # manifest: dsh.bundle.patch + dsh.client declarations
-├── cordis.patch.yml      # bundle layer: inserts the plugin row into a profile
-├── lib/index.js          # host half: delete/redact pipelines + four authenticated Fetch routes
-├── lib/client.js         # client half: settings panel / redaction dialog
-├── locale/{en,zh}.json   # Plugin Manager title/description metadata
-├── icon.svg              # Plugin Manager icon
-├── test/purge.test.mjs   # host-half unit tests (fake ctx + temp DSH home)
-└── test/client.test.mjs  # headless client tests (bundle contract + pure helpers, no DOM)
-```
-
-The four routes register on `ctx.connection.fetch`, so DSH applies its Host/Origin fence and browser/API Peer authentication, and only an owner Peer is admitted. The plugin keeps no loopback/Origin check of its own.
-
-```
-GET  /api/session-purge/list             → { ok, sessions: [...], housekeeping } (rows carry workspaceId / workspace / headered; housekeeping reports checked / cleaned / removed / remaining / problems / retry; removed counts residues actually cleared and retry means the next /list tries again)
-POST /api/session-purge/delete           → { sessionId } → { ok, sessionId, deleted[], freedBytes, projRows, wsRefs, tempSweep[], tempSweepTotal, tempSweepErrors, live[], descendants[], cascadeTruncated, existed }; adds tombstoneError when the deferred-cleanup record could not be written
-POST /api/session-purge/delete-workspace → { workspaceId } → { ok, sessionId (=workspaceId), workspaceId, workspaceTitle, deleted[], failures[], freedBytes, projRows, wsRefs, tempSweep[], tempSweepTotal, tempSweepErrors, live[], workspaceRecordDeleted, cascadeTruncated }; a partial failure keeps the workspace record, and the deferred-cleanup failure adds tombstoneError
-POST /api/session-purge/redact           → { sessionId, secrets?, prefixes? } → { ok, sessionId, files[], changedFiles, totalReplacements, backupsResidual, failures }
-```
+The full directory tree and the request/response fields of the four routes live in [docs/semantics.en.md](docs/semantics.en.md). The routes register on `ctx.connection.fetch`, so DSH applies its Host/Origin fence and Peer authentication and admits only an owner Peer; the plugin keeps no loopback/Origin check of its own.
 
 ## Install (modifies your DSH profile)
 
 Clone or download this repository (no npm dependencies), then **choose exactly one**: add `dsh-session-purge` to the profile's bundles list, or `insert` a row `name: 'dsh-session-purge'` into the profile's `cordis.patch.yml`. Doing both loads the plugin twice.
 
-> Since 0.5.22 the host routes register on `ctx.connection.fetch`; 0.5.23's deferred-residue reaping and the 0.5.29 hardening also live in the host half. **Host-half releases** need one client restart after updating an installed copy (HMR reloads the plugin row/client bundle but does not replace an already-registered old `/_dsh/...` route or rebuild the plugin instance — the reaping process fence depends on a new instance); **client-only releases** (0.5.27/0.5.28) just need a page reload to load the new bundle.
+> Since 0.5.22 the host routes register on `ctx.connection.fetch`; 0.5.23's deferred-residue reaping, the 0.5.29 hardening, and 0.5.30's title/size sources, temp-sweep content cache and tombstone migration also live in the host half. **Host-half releases** need one client restart after updating an installed copy (HMR reloads the plugin row/client bundle but does not replace an already-registered old `/_dsh/...` route or rebuild the plugin instance — the reaping process fence depends on a new instance); **client-only releases** (0.5.27/0.5.28) just need a page reload to load the new bundle.
 
 ## Tests
 
@@ -111,7 +73,7 @@ Local equivalent (repository clone, Node ≥ 24.9):
 npm run verify   # check + self-check + test
 ```
 
-Currently **77/77** (Node 24.21; runtimes without zstd skip the redaction cases, but the DSH 0.2.2 baseline requires Node ≥ 24.9). `test/purge.test.mjs` covers the host delete/redact pipeline plus the 0.5.29 hardening cases (cascade/workspace running preflight, temp-sweep removal failures through both `sweepTempOutputs` and `purgeTree`, tombstone read-failure preservation and lower-casing, route id normalisation); `test/client.test.mjs` covers the client bundle contract and pure helpers without a DOM or renderer, including the archived batch's full-dataset scope (search/filter never shrink it), the strip's wording matrix, the formatting/dialog helpers, the temp-sweep note, sequential run / between-request stop and summary.
+Currently **83/83** (Node 24.22.3; runtimes without zstd skip the redaction cases, but the DSH 0.2.2 baseline requires Node ≥ 24.9). `test/purge.test.mjs` covers the host delete/redact pipeline plus the 0.5.29/0.5.30 cases (cascade/workspace running preflight, temp-sweep removal failures through both `sweepTempOutputs` and `purgeTree`, tombstone read-failure preservation and lower-casing, header-validated title source, persistence-snapshot sizes, an agent without a `status` treated as running, the sweep content cache, the legacy tombstone migration, route id normalisation); `test/client.test.mjs` covers the client bundle contract and pure helpers without a DOM or renderer, including the archived batch's full-dataset scope (search/filter never shrink it), the strip's wording matrix, the formatting/dialog helpers, the temp-sweep note, sequential run / between-request stop and summary, and the resident-delete warning.
 
 > The `files` whitelist excludes `test/`: an installed npm / github dependency carries runtime files only. Run the post-upgrade self-check from a repository clone (or this workspace).
 
@@ -129,6 +91,6 @@ Currently **77/77** (Node 24.21; runtimes without zstd skip the redaction cases,
 - Subagents are hidden by default (cleanup relies on the main-session cascade); an orphan whose parent no longer exists (truncated cascade or residue from an older delete) is listed with an "orphan subagent" badge and can be deleted alone, and header-less orphans appear as "disk log only" rows; neither can cascade by parent; the conversation page's subagent family entries are a derived projection of the parent log and linger until rebuilt (disk and accounting are already clean);
 - After deleting a resident session: if the host still holds an agent object, it is conservatively skipped; the client says the host still holds it and a restart is needed for it to disappear; the ghost row stays until restart, and the first panel load after that restart reaps it automatically (provided the successful delete recorded a tombstone);
 - Electron render cache may retain recently rendered content briefly (inferred, not verified end-to-end);
-- End-to-end status: the three routes and two entries were verified on a real DSH 0.2.0-rc.2; since 0.2.1-rc.3 compatibility rests on static touchpoint audits (2026-10-26); on 0.2.2-rc.1 (2026-11-09) the host touchpoints were re-checked and the list route exercised; on 0.2.2-rc.2 (2026-11-12) the `sessionQuery`/`connection.fetch` touchpoints were re-checked, and after a restart an authenticated `/api/session-purge/list` returned 200 (9 rows) while an invalid delete body returned 400; on 0.2.2-rc.5 (2026-12-04) every touchpoint was re-checked against the installed build's sources (delete/redact not re-run end-to-end; that build has side evidence of a completed delete — a tombstone was recorded — but the guards and redaction were not re-tested); the 0.5.29 hardening passed a 14-check real-machine smoke on 2026-12-05: a real `$DSH_HOME` session log parsed frame by frame (911 frames), redaction of a copy of that real log (a fake secret injected, frame count preserved, masked, backup removed, original untouched), and the purge pipeline plus the whole-tree "running descendant" 409 preflight on a temporary DSH home. **Delete/redact on the live host were still not exercised through the GUI** (no browser control) — verify once manually after installing 0.5.29.
+- End-to-end status: the three routes and two entries were verified on a real DSH 0.2.0-rc.2; since 0.2.1-rc.3 compatibility rests on static touchpoint audits (2026-10-26); on 0.2.2-rc.1 (2026-11-09) the host touchpoints were re-checked and the list route exercised; on 0.2.2-rc.2 (2026-11-12) the `sessionQuery`/`connection.fetch` touchpoints were re-checked, and after a restart an authenticated `/api/session-purge/list` returned 200 (9 rows) while an invalid delete body returned 400; on 0.2.2-rc.5 (2026-12-04) every touchpoint was re-checked against the installed build's sources; the 0.5.29 hardening passed a 14-check real-machine smoke on 2026-12-05 (a real `$DSH_HOME` log parsed frame by frame, redaction of a copy of that real log, the purge pipeline and the whole-tree "running descendant" 409 preflight on a temporary DSH home); 0.3.0-rc.1 was re-checked on 2026-12-13 (`dshHomePath` provided by app-boot, the `sessionProjectionCache`/`sessionPersistence.list`/`storageDomain` shapes, the runtime `agents.get().status` getter, `api-session/removed`, `connection.fetch`, settings slots and theme tokens), and the running desktop app shows "Session cleanup" in the Settings navigation; **a real delete/redact inside the panel still needs one manual click-through**.
 
 Change history: [CHANGELOG.md](CHANGELOG.md) (from 0.3.4).

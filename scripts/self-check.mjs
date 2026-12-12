@@ -50,7 +50,7 @@ expect(
 )
 
 // --- shipped surface: `files` and `exports` -----------------------------------
-const shippedEntries = ['lib/', 'cordis.patch.yml', 'CHANGELOG.md', 'locale/', 'icon.svg']
+const shippedEntries = ['lib/', 'cordis.patch.yml', 'CHANGELOG.md', 'docs/', 'locale/', 'icon.svg']
 for (const entry of shippedEntries) {
   expect(pkg.files?.includes(entry), `package.files must include ${entry}; an installed copy would lose it`)
 }
@@ -114,8 +114,10 @@ const testCount = (
 ).reduce((sum, text) => sum + (text.match(/^test\(/gm)?.length ?? 0), 0)
 for (const readme of ['README.md', 'README.en.md']) {
   const text = await readFile(join(root, readme), 'utf8')
-  const declared = [...new Set([...text.matchAll(/(\d+)\/\1/g)].map((match) => Number(match[1])))]
-  expect(declared.length > 0, `${readme} must state the test count as N/N`)
+  // The count is quoted in bold (`**N/N**`) so a date such as 12/12 can never
+  // be mistaken for it by this check.
+  const declared = [...new Set([...text.matchAll(/\*\*(\d+)\/\1\*\*/g)].map((match) => Number(match[1])))]
+  expect(declared.length > 0, `${readme} must state the test count in bold as **N/N**`)
   for (const value of declared) {
     expect(value === testCount, `${readme} says ${value}/${value} tests, but test/ defines ${testCount}`)
   }

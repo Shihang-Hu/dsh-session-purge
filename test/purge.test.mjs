@@ -375,7 +375,12 @@ test('accounting leftovers after cleanup are surfaced, not swallowed', async () 
   await mkdir(join(projFile(LONE), 'stuck'), { recursive: true })
   await writeFile(join(projFile(LONE), 'stuck', 'keep.txt'), 'x')
   const ctx = makeCtx({ ...makeGraph([{ id: LONE, origin: 'human' }]) })
-  await assert.rejects(() => core.purgeTree(ctx, HOME, LONE), /记账未清干净[\s\S]*投影缓存/)
+  await assert.rejects(() => core.purgeTree(ctx, HOME, LONE), (error) => {
+    assert.match(error.message, /记账未清干净[\s\S]*投影缓存/)
+    assert.match(error.messageEn, /accounting is not fully clean[\s\S]*projection cache file still present/)
+    assert.doesNotMatch(error.messageEn, /[\u4e00-\u9fff]/, 'English copies must not leak Chinese details')
+    return true
+  })
   // the log itself is already gone — a retry only needs the accounting pass
   assert.equal(await exists(sessionDir(LONE)), false)
 })
@@ -698,6 +703,7 @@ test('redactSession refuses running sessions and bad input; residents are allowe
   await assert.rejects(() => core.redactSession(idle, HOME, LONE, { prefixes: ['ab'] }), /前缀/)
   // a session with no log is a 404, independent of the zstd runtime
   await assert.rejects(() => core.redactSession(idle, HOME, CHILD_B, { secrets: ['whatever-value'] }), /未找到/)
+  assert.equal(await exists(core.redactLockPath(HOME, CHILD_B)), false, 'a failed redaction releases its lock')
 })
 
 test('a redaction whose backup cannot be removed keeps the redacted log', async (t) => {
@@ -822,6 +828,71 @@ test('redactSession reads each log file at most once', async (t) => {
 })
 
 
+
+test('concurrent redactions of one session reject the second request and release the lock', async (t) => {
+  const zlib = await import('node:zlib')
+  if (typeof zlib.zstdCompressSync !== 'function' || typeof zlib.zstdDecompressSync !== 'function') {
+    t.skip('runtime has no zstd support')
+    return
+  }
+  await buildHome({
+    sessions: [{ id: LONE }],
+    workspaceState: { global: { archivedSessionIds: [], pinnedSessionIds: [] }, tables: { workspaces: {} } },
+  })
+  const secret = 's3cret-value-EXAMPLE'
+  const logFile = join(sessionDir(LONE), 'session.v4.jsonl.zstd')
+  const lines = Array.from({ length: 80 }, (_, i) => JSON.stringify({ n: i, t: `key ${secret} end` }))
+  await writeFile(logFile, Buffer.concat(lines.map((line) => zlib.zstdCompressSync(Buffer.from(`${line}\n`, 'utf8')))))
+  const ctx = makeCtx(makeGraph([{ id: LONE, origin: 'human' }]))
+  const first = core.redactSession(ctx, HOME, LONE, { secrets: [secret] })
+  const second = core.redactSession(ctx, HOME, LONE, { secrets: [secret] })
+  const [one, two] = await Promise.allSettled([first, second])
+  assert.equal(one.status, 'fulfilled', one.reason?.stack)
+  assert.equal(two.status, 'rejected')
+  assert.equal(two.reason?.status, 409)
+  assert.match(two.reason?.message, /已有脱敏操作在进行/)
+  assert.match(two.reason?.messageEn, /already in progress/)
+  assert.equal(await exists(core.redactLockPath(HOME, LONE)), false, 'the winner must release the lock')
+  const retry = await core.redactSession(ctx, HOME, LONE, { secrets: [secret] })
+  assert.equal(retry.failures, 0)
+  assert.equal(await exists(core.redactLockPath(HOME, LONE)), false)
+})
+
+test('an active redaction lock blocks another window while stale locks are reclaimed', async (t) => {
+  const zlib = await import('node:zlib')
+  if (typeof zlib.zstdCompressSync !== 'function' || typeof zlib.zstdDecompressSync !== 'function') {
+    t.skip('runtime has no zstd support')
+    return
+  }
+  await buildHome({
+    sessions: [{ id: LONE }],
+    workspaceState: { global: { archivedSessionIds: [], pinnedSessionIds: [] }, tables: { workspaces: {} } },
+  })
+  const secret = 's3cret-value-EXAMPLE'
+  const logFile = join(sessionDir(LONE), 'session.v4.jsonl.zstd')
+  await writeFile(logFile, zlib.zstdCompressSync(Buffer.from(`${JSON.stringify({ n: 1, t: `key ${secret} end` })}\n`, 'utf8')))
+  const ctx = makeCtx(makeGraph([{ id: LONE, origin: 'human' }]))
+  const lockFile = core.redactLockPath(HOME, LONE)
+  await mkdir(dirname(lockFile), { recursive: true })
+  await writeFile(lockFile, JSON.stringify({ pid: process.pid, acquiredAt: Date.now(), token: 'other-window' }))
+  await assert.rejects(() => core.redactSession(ctx, HOME, LONE, { secrets: [secret] }), (error) => {
+    assert.equal(error.status, 409)
+    assert.match(error.messageEn, /already in progress/)
+    return true
+  })
+  assert.equal(await exists(lockFile), true, 'the active lock belongs to the other request')
+  // A lock past its maximum age is reclaimed even if the pid was reused.
+  await writeFile(lockFile, JSON.stringify({ pid: process.pid, acquiredAt: Date.now() - 60 * 60 * 1000, token: 'aged' }))
+  const reclaimed = await core.redactSession(ctx, HOME, LONE, { secrets: [secret] })
+  assert.equal(reclaimed.changedFiles, 1)
+  assert.equal(await exists(lockFile), false)
+  // A fresh lock whose owning pid no longer exists is stale immediately.
+  await writeFile(lockFile, JSON.stringify({ pid: 2147483647, acquiredAt: Date.now(), token: 'dead' }))
+  const deadOwner = await core.redactSession(ctx, HOME, LONE, { secrets: [secret] })
+  assert.equal(deadOwner.failures, 0)
+  assert.equal(await exists(lockFile), false)
+})
+
 test('redaction replaces every rule in one pass and counts colliding masks', async (t) => {
   const zlib = await import('node:zlib')
   if (typeof zlib.zstdCompressSync !== 'function' || typeof zlib.zstdDecompressSync !== 'function') {
@@ -931,11 +1002,13 @@ test('one failing log file does not abort the others, and corrupt files are note
   const failed = report.files.find((f) => f.error !== undefined)
   assert.equal(failed.file, breaker)
   assert.match(failed.error, /破坏日志结构/)
+  assert.match(failed.errorEn, /Replacement would break the log structure/)
   const done = report.files.find((f) => f.changed)
   assert.equal(done.file, healthy)
   const noted = report.files.find((f) => f.note !== undefined)
   assert.equal(noted.file, corrupt)
   assert.match(noted.note, /未检测到 zstd 帧/)
+  assert.match(noted.noteEn, /No zstd frame detected/)
   assert.equal(noted.changed, false)
   // the healthy file really was redacted despite the failure elsewhere
   const read = await readFile(healthy)
@@ -1464,7 +1537,11 @@ test('a failed fallback record delete rolls the order entry back', async () => {
   storageDomain.wsTable.delete = () => { throw new Error('disk full') }
   const ctx = makeCtx({ ...makeGraph([]), storageDomain })
 
-  await assert.rejects(() => core.purgeWorkspace(ctx, HOME, 'ws1'), /工作区记录（域）删除失败：disk full/)
+  await assert.rejects(() => core.purgeWorkspace(ctx, HOME, 'ws1'), (error) => {
+    assert.match(error.message, /工作区记录（域）删除失败：disk full/)
+    assert.match(error.messageEn, /workspace record \(domain\) delete failed: disk full/)
+    return true
+  })
 
   assert.deepEqual(storageDomain.globalState().workspaceIds, ['ws1'], 'the filtered order must be rolled back with the record')
   assert.equal(storageDomain.globalState().pendingMutation, undefined, 'the rollback clears the pending marker as well')
@@ -1482,7 +1559,11 @@ test('an unreadable workspace registry is reported, not treated as absent', asyn
   await writeFile(join(HOME, 'storages', 'workspace.json'), '{not json')
   const ctx = makeCtx({ ...makeGraph([]) })
 
-  await assert.rejects(() => core.purgeWorkspace(ctx, HOME, 'ws1'), /工作区注册表无法解析/)
+  await assert.rejects(() => core.purgeWorkspace(ctx, HOME, 'ws1'), (error) => {
+    assert.match(error.message, /工作区注册表无法解析/)
+    assert.match(error.messageEn, /workspace registry cannot be parsed/)
+    return true
+  })
 })
 
 test('a foreign unit header blocks the file-level rewrite and the survivor is reported', async () => {
@@ -1496,7 +1577,12 @@ test('a foreign unit header blocks the file-level rewrite and the survivor is re
   })
   const ctx = makeCtx({ ...makeGraph([{ id: LONE, origin: 'human' }]) })
 
-  await assert.rejects(() => core.purgeTree(ctx, HOME, LONE), /工作区注册表拒绝改写.*someone-else/s)
+  await assert.rejects(() => core.purgeTree(ctx, HOME, LONE), (error) => {
+    assert.match(error.message, /工作区注册表拒绝改写.*someone-else/s)
+    assert.match(error.messageEn, /workspace registry rewrite refused.*the unit header is not a workspace document.*someone-else/s)
+    assert.doesNotMatch(error.messageEn, /[\u4e00-\u9fff]/)
+    return true
+  })
 
   const registry = JSON.parse(await readFile(join(HOME, 'storages', 'workspace.json'), 'utf8'))
   assert.deepEqual(registry.unit, { name: 'someone-else', version: 1 }, 'the foreign document must be left untouched')
@@ -1759,23 +1845,24 @@ test('the routes reject malformed bodies with 400 and a reason', async () => {
       headers: { 'content-type': 'application/json' },
       body,
     }))
-  const expect400 = async (path, body, reason) => {
+  const expect400 = async (path, body, reason, reasonEn) => {
     const response = await post(path, body)
     const payload = await response.json()
     assert.equal(response.status, 400, `${path} <- ${String(body)}`)
     assert.equal(payload.ok, false)
     assert.match(payload.reason, reason)
+    assert.match(payload.reasonEn, reasonEn, 'the host must ship an English copy for the client')
   }
 
-  await expect400('/api/session-purge/delete', '{oops', /请求体不是合法 JSON/)
-  await expect400('/api/session-purge/delete', '{}', /sessionId 必填/)
-  await expect400('/api/session-purge/delete', JSON.stringify({ sessionId: 'session-../../evil' }), /会话 id 不合法/)
-  await expect400('/api/session-purge/delete-workspace', JSON.stringify({}), /workspaceId 必填/)
-  await expect400('/api/session-purge/delete-workspace', JSON.stringify({ workspaceId: 'ws\n1' }), /workspaceId 不合法/)
-  await expect400('/api/session-purge/delete-workspace', JSON.stringify({ workspaceId: 'x'.repeat(201) }), /workspaceId 不合法/)
-  await expect400('/api/session-purge/redact', undefined, /请求体不是合法 JSON/)
-  await expect400('/api/session-purge/redact', '{}', /sessionId 必填/)
-  await expect400('/api/session-purge/redact', JSON.stringify({ sessionId: LONE }), /至少提供一项/)
+  await expect400('/api/session-purge/delete', '{oops', /请求体不是合法 JSON/, /^Request body is not valid JSON$/)
+  await expect400('/api/session-purge/delete', '{}', /sessionId 必填/, /^sessionId is required$/)
+  await expect400('/api/session-purge/delete', JSON.stringify({ sessionId: 'session-../../evil' }), /会话 id 不合法/, /^Invalid session id: /)
+  await expect400('/api/session-purge/delete-workspace', JSON.stringify({}), /workspaceId 必填/, /^workspaceId is required$/)
+  await expect400('/api/session-purge/delete-workspace', JSON.stringify({ workspaceId: 'ws\n1' }), /workspaceId 不合法/, /^Invalid workspaceId: /)
+  await expect400('/api/session-purge/delete-workspace', JSON.stringify({ workspaceId: 'x'.repeat(201) }), /workspaceId 不合法/, /^Invalid workspaceId: /)
+  await expect400('/api/session-purge/redact', undefined, /请求体不是合法 JSON/, /^Request body is not valid JSON$/)
+  await expect400('/api/session-purge/redact', '{}', /sessionId 必填/, /^sessionId is required$/)
+  await expect400('/api/session-purge/redact', JSON.stringify({ sessionId: LONE }), /至少提供一项/, /^Provide at least one secret or prefix$/)
 })
 
 test('the delete route normalises an upper-case session id and deletes the canonical session', async () => {

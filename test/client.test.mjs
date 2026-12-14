@@ -574,6 +574,24 @@ test('postJson normalizes success, HTTP rejection, cancellation and timeout outc
   assert.match(timedOut.error, /请求超时：宿主 \d+s 内未响应/)
 })
 
+
+test('English host errors, per-file errors and notes prefer the host English copies', async () => {
+  const payload = { ok: false, reason: '该会话正在运行', reasonEn: 'The session is running' }
+  const en = loadBundle({ lang: 'en', fetchImpl: async () => ({ status: 409, json: async () => payload }) }).plugin.__internals
+  assert.deepEqual(await en.postJson('/x', {}, 1000), { ok: false, error: 'The session is running' })
+  assert.equal(en.hostMessage(payload, 409), 'The session is running')
+  assert.equal(en.hostMessage({ reason: '只有中文' }, 409), '只有中文', 'old hosts fall back to reason')
+  assert.equal(en.hostMessage(null, 502), 'HTTP 502')
+
+  const zh = loadBundle({ fetchImpl: async () => ({ status: 409, json: async () => payload }) }).plugin.__internals
+  assert.deepEqual(await zh.postJson('/x', {}, 1000), { ok: false, error: '该会话正在运行' })
+
+  assert.equal(en.redactFileLine({ file: 'b.zstd', error: '中文错误', errorEn: 'English failure' }), 'b.zstd: failed (English failure)')
+  assert.equal(en.redactFileLine({ file: 'c.zstd', note: '中文说明', noteEn: 'English note' }), 'c.zstd: English note')
+  assert.equal(en.redactFileLine({ file: 'd.zstd', error: '旧宿主错误' }), 'd.zstd: failed (旧宿主错误)')
+  assert.equal(zh.redactFileLine({ file: 'b.zstd', error: '中文错误', errorEn: 'English failure' }), 'b.zstd：失败（中文错误）')
+})
+
 test('an armed delete on a resident session explains the stale open view', () => {
   const { plugin } = loadBundle()
   const note = plugin.__internals.armedResidentNote

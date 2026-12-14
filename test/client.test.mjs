@@ -57,21 +57,35 @@ function loadBundle({ baseURI = 'http://127.0.0.1:54216/', hasDocument = true, l
   return { entry, plugin }
 }
 
-test('the bundle registers the plugin contract under the expected id', () => {
-  const { entry, plugin } = loadBundle()
+/** Minimal `locale` service: the `getLocale` + `subscribe` face the shell provides. */
+function makeLocale(active) {
+  const listeners = new Set()
+  return {
+    getLocale: () => ({ active }),
+    subscribe: (listener) => {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+    setActive(next) {
+      active = next
+      for (const listener of [...listeners]) listener()
+    },
+    listenerCount: () => listeners.size,
+  }
+}
 
-  assert.equal(entry.id, 'dsh-session-purge')
-  assert.equal(typeof entry.factory, 'function')
-  assert.equal(typeof plugin.apply, 'function')
-  assert.deepEqual(plugin.inject, ['slots'])
-  assert.equal(typeof plugin.__internals, 'object')
-})
-
-test('apply registers the settings panel and the redact overlay', () => {
-  const { plugin } = loadBundle()
+/** Context stub for `apply`: slot capture, locale lookup, and Cordis effect plumbing. */
+function applyContext(locale) {
   const injected = []
   const registered = []
+  const effects = []
   const ctx = {
+    get: (name) => name === 'locale' ? locale : undefined,
+    effect: (callback, label) => {
+      const dispose = callback()
+      effects.push({ label, dispose })
+      return dispose
+    },
     slots: {
       inject: (name, register) => {
         injected.push(name)
@@ -80,15 +94,61 @@ test('apply registers the settings panel and the redact overlay', () => {
       register: (meta, component) => registered.push({ meta, component }),
     },
   }
+  return { ctx, injected, registered, effects }
+}
+
+test('the bundle registers the plugin contract under the expected id', () => {
+  const { entry, plugin } = loadBundle()
+
+  assert.equal(entry.id, 'dsh-session-purge')
+  assert.equal(typeof entry.factory, 'function')
+  assert.equal(typeof plugin.apply, 'function')
+  assert.deepEqual(plugin.inject, ['slots', 'locale'])
+  assert.equal(typeof plugin.__internals, 'object')
+})
+
+test('apply registers the settings panel and the redact overlay', () => {
+  const { plugin } = loadBundle()
+  const { ctx, injected, registered } = applyContext(makeLocale('zh'))
 
   plugin.apply(ctx)
 
   assert.deepEqual(injected, ['shell.overlay', 'settings.section'])
-  assert.deepEqual(registered.map((item) => item.meta), [
-    { name: 'shell.overlay', id: 'session-purge-redact', order: 121 },
-    { name: 'settings.section', id: 'session-purge', order: 45, label: '会话清理' },
-  ])
+  assert.deepEqual(registered[0].meta, { name: 'shell.overlay', id: 'session-purge-redact', order: 121 })
+  const { label, ...settingsMeta } = registered[1].meta
+  assert.deepEqual(settingsMeta, { name: 'settings.section', id: 'session-purge', order: 45 })
+  assert.equal(typeof label, 'function', 'the settings nav label must be a locale-following thunk')
+  assert.equal(label(), '会话清理')
   for (const item of registered) assert.equal(typeof item.component, 'function')
+})
+
+test('apply takes the language from the locale service and the nav label follows later switches', () => {
+  // Desktop serves <html lang="en"> first; the locale plugin provides its
+  // service only after an async bridge read. Declaring the `locale` inject
+  // dependency is what makes the shell hold apply until that service exists.
+  const { plugin } = loadBundle({ lang: 'en', languages: ['en-US'] })
+  const locale = makeLocale('zh')
+  const { ctx, registered, effects } = applyContext(locale)
+
+  plugin.apply(ctx)
+  const label = registered[1].meta.label
+  assert.equal(label(), '会话清理', 'the active service language wins over the served lang="en"')
+  assert.equal(plugin.__internals.tr('刷新'), '刷新')
+  assert.equal(effects.length, 1)
+  assert.equal(effects[0].label, 'session-purge: locale')
+
+  // The subscription lives at plugin scope: currentLocale follows a switch
+  // even while no panel component is mounted to subscribe on its own.
+  locale.setActive('en')
+  assert.equal(label(), 'Session cleanup')
+  assert.equal(plugin.__internals.tr('刷新'), 'Refresh')
+  locale.setActive('zh')
+  assert.equal(label(), '会话清理')
+  assert.equal(plugin.__internals.tr('刷新'), '刷新')
+
+  // Cordis disposes the effect on unload; a stale listener must not survive.
+  effects[0].dispose()
+  assert.equal(locale.listenerCount(), 0)
 })
 
 test('route URLs resolve against document.baseURI and fall back to root-relative', () => {

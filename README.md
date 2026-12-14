@@ -6,7 +6,7 @@
 
 > [!IMPORTANT]
 > 社区第三方插件，与 DeepSeek 官方无隶属关系；触点均为 Harness 内部实现面（非文档化 API）。
-> 兼容基线：`@deepseek-ai/dsh-desktop` **0.3.0-rc.1**（Windows x64，stable 渠道；0.2.1-rc.3/rc.5 于 2026-10-26/30 逐触点审计；0.2.2-rc.2 于 2026-11-12 复核；0.2.2-rc.5 于 2026-12-04 逐触点复核；0.3.0-rc.1 于 2026-12-13 逐触点复核 `dshHomePath`/`sessionQuery`/`sessions`/`sessionProjectionCache`/`sessionPersistence`/`storageDomain`/`workspaceRegistry`/`agents`/`connection.fetch`/`api-session/removed`/客户端槽位与主题 token，未发现破坏性漂移；真机验证记录见「已知限制」末条）。nightly/alpha 更新可能**静默破坏兼容**——升级 DSH 后先运行 `npm test`（应 **94/94**）。
+> 兼容基线：`@deepseek-ai/dsh-desktop` **0.3.0-rc.1**（Windows x64，stable 渠道；0.2.1-rc.3/rc.5 于 2026-10-26/30 逐触点审计；0.2.2-rc.2 于 2026-11-12 复核；0.2.2-rc.5 于 2026-12-04 逐触点复核；0.3.0-rc.1 于 2026-12-13 逐触点复核 `dshHomePath`/`sessionQuery`/`sessions`/`sessionProjectionCache`/`sessionPersistence`/`storageDomain`/`workspaceRegistry`/`agents`/`connection.fetch`/`api-session/removed`/客户端槽位与主题 token，未发现破坏性漂移；真机验证记录见「已知限制」末条）。nightly/alpha 更新可能**静默破坏兼容**——升级 DSH 后先运行 `npm test`（应 **95/95**）。
 
 > [!WARNING]
 > **删除即永久，无回收站**；脱敏只改写本地日志文件，**不能替代密钥轮换**。
@@ -26,7 +26,7 @@
 
 ## 语言
 
-面板与脱敏对话框跟随 DSH 客户端 `locale` 服务的当前语言（不可用时回退 `<html lang>` 与浏览器语言）：中文文案保持原样，英文界面使用内置英文词典（静态文案、全部摘要句与宿主错误均已覆盖），切换语言后已打开的面板会重新渲染。宿主错误响应同时提供中文 `reason` 与英文 `reasonEn`，脱敏单文件条目另带 `errorEn`/`noteEn`，客户端按当前语言选用；旧宿主缺少这些字段时回退中文原文。
+设置导航项、面板与脱敏对话框跟随 DSH 客户端 `locale` 服务的当前语言。客户端插件声明 `locale` 依赖，只在宿主提供该服务后才注册（不会在桌面端异步读取语言前误用静态入口的 `<html lang="en">`），并在整个插件生命周期订阅语言变化：中文文案保持原样，英文界面使用内置英文词典（静态文案、全部摘要句与宿主错误均已覆盖），切换语言后设置导航标签、已打开的面板与对话框都会更新。仅在无法访问 `locale` 服务的退化环境回退 `<html lang>` 与浏览器语言。宿主错误响应同时提供中文 `reason` 与英文 `reasonEn`，脱敏单文件条目另带 `errorEn`/`noteEn`，客户端按当前语言选用；旧宿主缺少这些字段时回退中文原文。
 
 ## 页面布局重置
 
@@ -77,7 +77,7 @@ GitHub Actions 在**任意分支的 push** 与 **pull request** 上自动运行�
 npm run verify   # check + self-check + test
 ```
 
-当前 **94/94**（Node 24.21.0；脱敏用例在无 zstd 的运行时跳过，但 DSH 0.2.2 基线要求 Node ≥ 24.9）。`test/purge.test.mjs` 覆盖宿主删除/脱敏流水线，含 0.5.33 用例（单遍替换与掩码碰撞计数、临时文件校验后原子替换、重命名失败保留原文件、替换后读回失败回滚、清扫预算写入 `tempSweepTotal`）、0.5.34 用例（宿主英文 `reasonEn`/`errorEn`/`noteEn`、并发脱敏 409 与进程内/文件锁、陈旧锁回收）与 0.5.29/0.5.30 用例（级联/工作区运行中预检、TEMP 清扫删除失败计数——`sweepTempOutputs` 与 `purgeTree` 两条路径、tombstone 读失败不覆盖与大写归一、标题优先来源、持久化快照尺寸、无 `status` 的 agent 视为运行中、清扫内容缓存、tombstone 旧路径迁移、路由大小写归一），`test/client.test.mjs` 覆盖客户端 bundle 契约与纯函数（不依赖 DOM 与渲染器），含已归档批量删除的全量范围（搜索/筛选不缩小）、操作条文案矩阵、格式化/对话框辅助函数、临时清扫摘要、顺序执行/请求间停止与摘要、驻留会话删除提示、缺省时间与工作区隐藏运行成员、英文文案与词典覆盖率。
+当前 **95/95**（Node 24.21.0；脱敏用例在无 zstd 的运行时跳过，但 DSH 0.2.2 基线要求 Node ≥ 24.9）。`test/purge.test.mjs` 覆盖宿主删除/脱敏流水线，含 0.5.33 用例（单遍替换与掩码碰撞计数、临时文件校验后原子替换、重命名失败保留原文件、替换后读回失败回滚、清扫预算写入 `tempSweepTotal`）、0.5.34 用例（宿主英文 `reasonEn`/`errorEn`/`noteEn`、并发脱敏 409 与进程内/文件锁、陈旧锁回收）与 0.5.29/0.5.30 用例（级联/工作区运行中预检、TEMP 清扫删除失败计数——`sweepTempOutputs` 与 `purgeTree` 两条路径、tombstone 读失败不覆盖与大写归一、标题优先来源、持久化快照尺寸、无 `status` 的 agent 视为运行中、清扫内容缓存、tombstone 旧路径迁移、路由大小写归一），`test/client.test.mjs` 覆盖客户端 bundle 契约与纯函数（不依赖 DOM 与渲染器），含已归档批量删除的全量范围（搜索/筛选不缩小）、操作条文案矩阵、格式化/对话框辅助函数、临时清扫摘要、顺序执行/请求间停止与摘要、驻留会话删除提示、缺省时间与工作区隐藏运行成员、英文文案与词典覆盖率、0.5.35 的 locale 生命周期回归（依赖声明、服务语言优先于静态 `<html lang>`、导航标签与插件级订阅随语言切换并正确释放）。
 
 > `files` 白名单不含 `test/`：通过 npm / github 依赖安装的副本只有运行时文件。升级后的自检请在仓库 clone（或本工作区）中运行。
 
@@ -95,6 +95,6 @@ npm run verify   # check + self-check + test
 - 子代理默认不在面板列出（清理依赖主会话级联）；父会话已不存在的孤儿子代理（级联截断或旧版本删除残留）会以「孤儿子代理」标记列出、可单独删除，无 header 的孤儿以「仅磁盘日志」列出，二者都无法按父级级联；对话页的子代理家族条目是父日志的派生投影，删除后界面残留到重建（磁盘与记账已净）；
 - 驻留会话删除后：宿主仍持代理对象则保守跳过，客户端提示"宿主仍驻留该会话，彻底消失需重启客户端"；幽灵行留到下次重启，重启后的首次面板加载会自动收尾（前提是该次删除已成功并写入 tombstone）；
 - Electron 渲染缓存可能短期保留已渲染内容（推断，未端到端验证）；
-- 端到端验证：0.2.0-rc.2 真机验证三个路由与两个入口；0.2.1-rc.3 起为逐触点静态审计（2026-10-26）；0.2.2-rc.1（2026-11-09）复核宿主触点并实测 list 路由；0.2.2-rc.2（2026-11-12）复核 `sessionQuery`/`connection.fetch` 触点，重启后带认证 cookie 实测 `/api/session-purge/list` 200 与无效 delete body 400；0.2.2-rc.5（2026-12-04）对照安装副本源码逐触点复核；0.5.29 宿主加固于 2026-12-05 通过 14 项真机冒烟（真实 `$DSH_HOME` 日志帧解析、真实日志副本脱敏、临时 DSH home 上删除管线与运行中后代整树预检）；0.3.0-rc.1 于 2026-12-13 逐触点复核（`dshHomePath` 由 app-boot 提供、`sessionProjectionCache`/`sessionPersistence.list`/`storageDomain` 域形状、`agents.get().status` 运行期 getter、`api-session/removed`、`connection.fetch`、设置槽位与主题 token），并在运行的桌面端确认「会话清理」出现在设置导航中；**面板内的真实删除/脱敏仍需手动点击验证一次**。
+- 端到端验证：0.2.0-rc.2 真机验证三个路由与两个入口；0.2.1-rc.3 起为逐触点静态审计（2026-10-26）；0.2.2-rc.1（2026-11-09）复核宿主触点并实测 list 路由；0.2.2-rc.2（2026-11-12）复核 `sessionQuery`/`connection.fetch` 触点，重启后带认证 cookie 实测 `/api/session-purge/list` 200 与无效 delete body 400；0.2.2-rc.5（2026-12-04）对照安装副本源码逐触点复核；0.5.29 宿主加固于 2026-12-05 通过 14 项真机冒烟（真实 `$DSH_HOME` 日志帧解析、真实日志副本脱敏、临时 DSH home 上删除管线与运行中后代整树预检）；0.3.0-rc.1 于 2026-12-13 逐触点复核（`dshHomePath` 由 app-boot 提供、`sessionProjectionCache`/`sessionPersistence.list`/`storageDomain` 域形状、`agents.get().status` 运行期 getter、`api-session/removed`、`connection.fetch`、设置槽位与主题 token），并在运行的桌面端确认该入口出现在设置导航中；0.5.35 于 2026-12-15 在 0.3.0-rc.2 上真机确认：通用设置语言为中文时，设置导航「会话清理」与面板文案均为中文（此前因 locale 初始化时序显示为英文）；**面板内的真实删除/脱敏仍需手动点击验证一次**。
 
 变更历史见 [CHANGELOG.md](CHANGELOG.md)（自 0.3.4 起记录）。

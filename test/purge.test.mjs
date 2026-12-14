@@ -8,7 +8,7 @@
  */
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdir, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -613,6 +613,33 @@ test('a completed purge reports a locked temp directory instead of throwing', as
   await rm(tmp, { recursive: true, force: true })
 })
 
+
+test('a sweep budget stop is carried into the deduplicated tempSweepTotal', async () => {
+  const tmp = join(HOME, 'tmp-budget')
+  const dir = join(tmp, 'dsh-spill-budget')
+  await mkdir(dir, { recursive: true })
+  try {
+    for (let i = 0; i < 17; i++) await writeFile(join(dir, `out-${i}.txt`), 'placeholder')
+    const fsp = await import('node:fs/promises')
+    // 16 files of 32MB-1 stay just below the 512MB byte budget; the 17th
+    // crosses it before being read. Every file claims to mention the session.
+    const io = {
+      stat: async () => ({ size: 32 * 1024 * 1024 - 1, mtimeMs: 0 }),
+      readFile: async () => `session ${LONE}`,
+      rm: (path, options) => fsp.rm(path, options),
+    }
+    const report = { tempSweep: [] }
+    await core.sweepTreeTempOutputs([LONE], report, { tmpRoot: tmp, io })
+    assert.equal(report.tempSweepTotal.budgetHit, true, 'the budget stop must survive the deduplicated total')
+    assert.equal(report.tempSweepTotal.dirs, 1)
+    assert.equal(report.tempSweepTotal.files, 17)
+    assert.equal(report.tempSweep[0].budgetHit, true)
+    assert.equal(await exists(dir), false)
+  } finally {
+    await rm(tmp, { recursive: true, force: true })
+  }
+})
+
 test('redactSession masks secrets and prefixes with the frame layout preserved', async (t) => {
   const zlib = await import('node:zlib')
   if (typeof zlib.zstdCompressSync !== 'function' || typeof zlib.zstdDecompressSync !== 'function') {
@@ -695,7 +722,7 @@ test('a redaction whose backup cannot be removed keeps the redacted log', async 
   const io = {
     readFile: (path) => fsp.readFile(path),
     writeFile: (path, data) => { saw.push(['write', path]); return fsp.writeFile(path, data) },
-    rename: (from, to) => fsp.rename(from, to),
+    rename: (from, to) => { saw.push(['rename', from, to]); return fsp.rename(from, to) },
     rm: async (path, options) => {
       saw.push(['rm', path])
       throw Object.assign(new Error(`EPERM: staged cleanup failure: ${path}`), { code: 'EPERM' })
@@ -707,7 +734,11 @@ test('a redaction whose backup cannot be removed keeps the redacted log', async 
     assert.equal(entry.changed, true)
     assert.equal(entry.backupResidual, backup)
     assert.match(entry.backupError, /staged cleanup failure/)
-    assert.deepEqual(saw, [['write', backup], ['write', logFile], ['rm', backup]])
+    assert.equal(saw.length, 4)
+    assert.deepEqual(saw[0], ['write', backup])
+    assert.match(saw[1][1], /\.dsh-session-purge\.tmp$/,'the write must target a staging file, not the live log')
+    assert.deepEqual(saw[2], ['rename', saw[1][1], logFile])
+    assert.deepEqual(saw[3], ['rm', backup])
 
     const read = await readFile(logFile)
     const starts = core.zstdFrameStarts(read, zlib.zstdDecompressSync)
@@ -720,7 +751,7 @@ test('a redaction whose backup cannot be removed keeps the redacted log', async 
   }
 })
 
-test('a failed write still rolls back from the backup', async (t) => {
+test('a failed staged write leaves the original untouched and removes the backup', async (t) => {
   const zlib = await import('node:zlib')
   if (typeof zlib.zstdCompressSync !== 'function' || typeof zlib.zstdDecompressSync !== 'function') {
     t.skip('runtime has no zstd support')
@@ -751,10 +782,11 @@ test('a failed write still rolls back from the backup', async (t) => {
   try {
     await assert.rejects(
       () => core.redactLogFile(logFile, { secrets: [secret], prefixes: [] }, io),
-      /已回滚原文件[\s\S]*ENOSPC/,
+      /原文件未改动[\s\S]*ENOSPC/,
     )
-    assert.deepEqual(await readFile(logFile), original, 'a failed write must leave the original log in place')
-    assert.equal(await exists(backup), false, 'the rollback consumes the backup')
+    assert.deepEqual(await readFile(logFile), original, 'a failed staging write must leave the original log in place')
+    assert.equal(await exists(backup), false, 'the untouched original makes the plaintext backup redundant')
+    assert.deepEqual((await readdir(dir)).filter((name) => name.includes('dsh-session-purge')), [])
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -787,6 +819,85 @@ test('redactSession reads each log file at most once', async (t) => {
   assert.equal(entry.replacements['abcd1234[REDACTED]'], 1)
   assert.equal(entry.changed, true)
   await rm(dir, { recursive: true, force: true })
+})
+
+
+test('redaction replaces every rule in one pass and counts colliding masks', async (t) => {
+  const zlib = await import('node:zlib')
+  if (typeof zlib.zstdCompressSync !== 'function' || typeof zlib.zstdDecompressSync !== 'function') {
+    t.skip('runtime has no zstd support')
+    return
+  }
+  const secretA = 'abcd-SECRET-ONE'
+  const secretB = 'abcd-SECRET-TWO'
+  const shortSecret = 'zzzz-longer-secret'
+  const longSecret = `${shortSecret}-value`
+  const dir = sessionDir(LONE)
+  await rm(dir, { recursive: true, force: true })
+  await mkdir(dir, { recursive: true })
+  const lines = [
+    JSON.stringify({ n: 1, t: `a ${secretA} b ${secretB} c` }),
+    JSON.stringify({ n: 2, t: `d ${longSecret} e` }),
+    JSON.stringify({ n: 3, t: 'f REDA123456XYZ g' }),
+  ]
+  const logFile = join(dir, 'session.v4.jsonl.zstd')
+  await writeFile(logFile, Buffer.concat(lines.map((line) => zlib.zstdCompressSync(Buffer.from(`${line}\n`, 'utf8')))))
+  try {
+    // The shorter secret is listed before the longer one, and the prefix REDA
+    // used to match inside the mask `[REDACTED:...]` after the first pass.
+    const entry = await core.redactLogFile(logFile, {
+      secrets: [shortSecret, secretA, longSecret, secretB],
+      prefixes: ['REDA'],
+    })
+    assert.equal(entry.changed, true)
+    assert.equal(entry.replacements['[REDACTED:abcd…len15]'], 2, 'both colliding mask hits are counted')
+    assert.equal(entry.replacements[`[REDACTED:zzzz…len${longSecret.length}]`], 1, 'the longer secret wins over its shorter prefix spelling')
+    assert.deepEqual(Object.keys(entry.replacements).sort(), ['[REDACTED:abcd…len15]', `[REDACTED:zzzz…len${longSecret.length}]`, 'REDA[REDACTED]'].sort())
+    const read = await readFile(logFile)
+    const starts = core.zstdFrameStarts(read, zlib.zstdDecompressSync)
+    const text = Buffer.concat(starts.map((at, i) => zlib.zstdDecompressSync(read.subarray(at, i + 1 < starts.length ? starts[i + 1] : read.length)))).toString('utf8')
+    assert.equal(starts.length, 3)
+    for (const secret of [shortSecret, longSecret, secretA, secretB]) assert.equal(text.includes(secret), false)
+    assert.equal(text.includes('REDA123456XYZ'), false)
+    assert.equal(text.split('[REDACTED:abcd…len15]').length - 1, 2)
+    assert.equal(text.includes('REDA[REDACTED]'), true)
+    assert.equal(text.includes('[REDA[REDACTED]'), false, 'a prefix rule must not rewrite an inserted mask')
+    for (const line of text.split('\n')) if (line.trim()) assert.doesNotThrow(() => JSON.parse(line))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('a failed atomic rename keeps the original log and removes both temporary files', async (t) => {
+  const zlib = await import('node:zlib')
+  if (typeof zlib.zstdCompressSync !== 'function' || typeof zlib.zstdDecompressSync !== 'function') {
+    t.skip('runtime has no zstd support')
+    return
+  }
+  const secret = 's3cret-value-EXAMPLE'
+  const dir = sessionDir(LONE)
+  await rm(dir, { recursive: true, force: true })
+  await mkdir(dir, { recursive: true })
+  const logFile = join(dir, 'session.v4.jsonl.zstd')
+  const original = zlib.zstdCompressSync(Buffer.from(`${JSON.stringify({ n: 1, t: `key ${secret} end` })}\n`, 'utf8'))
+  await writeFile(logFile, original)
+  const fsp = await import('node:fs/promises')
+  const io = {
+    readFile: (path) => fsp.readFile(path),
+    writeFile: (path, data) => fsp.writeFile(path, data),
+    rename: async () => { throw Object.assign(new Error('EACCES: rename denied'), { code: 'EACCES' }) },
+    rm: (path, options) => fsp.rm(path, options),
+  }
+  try {
+    await assert.rejects(
+      () => core.redactLogFile(logFile, { secrets: [secret], prefixes: [] }, io),
+      /原文件未改动[\s\S]*EACCES/,
+    )
+    assert.deepEqual(await readFile(logFile), original, 'the live log is untouched until rename succeeds')
+    assert.deepEqual((await readdir(dir)).filter((name) => name.includes('dsh-session-purge')), [], 'no staging file or plaintext backup survives')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })
 
 test('one failing log file does not abort the others, and corrupt files are noted', async (t) => {
@@ -1466,7 +1577,7 @@ test('delete refuses a host log location inside the sessions root but outside th
   assert.deepEqual(ctx.emitted, [])
 })
 
-test('a write-back that reads back different bytes rolls back from the backup', async (t) => {
+test('a staging write that reads back different bytes is refused before the live log is touched', async (t) => {
   const zlib = await import('node:zlib')
   if (typeof zlib.zstdCompressSync !== 'function' || typeof zlib.zstdDecompressSync !== 'function') {
     t.skip('runtime has no zstd support')
@@ -1488,8 +1599,8 @@ test('a write-back that reads back different bytes rolls back from the backup', 
   let writeCount = 0
   const io = {
     readFile: (path) => fsp.readFile(path),
-    // The second write is the redacted log: succeed at the syscall but drop the
-    // replacement, so the post-write READ-BACK check (not the write) must fail.
+    // The second write is the staging file: succeed at the syscall but drop the
+    // replacement, so the pre-rename READ-BACK check (not the write) must fail.
     writeFile: async (path, data) => {
       writeCount++
       return fsp.writeFile(path, writeCount === 2 ? original : data)
@@ -1504,8 +1615,49 @@ test('a write-back that reads back different bytes rolls back from the backup', 
       (error) => /写回校验失败/.test(error.message),
     )
     assert.equal(writeCount, 2)
+    assert.deepEqual(await readFile(logFile), original, 'the live log was never replaced')
+    assert.equal(await exists(backup), false, 'the untouched original makes the plaintext backup redundant')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+
+test('a post-rename read-back mismatch restores the original from the backup', async (t) => {
+  const zlib = await import('node:zlib')
+  if (typeof zlib.zstdCompressSync !== 'function' || typeof zlib.zstdDecompressSync !== 'function') {
+    t.skip('runtime has no zstd support')
+    return
+  }
+  const secret = 's3cret-value-EXAMPLE'
+  const dir = sessionDir(LONE)
+  await rm(dir, { recursive: true, force: true })
+  await mkdir(dir, { recursive: true })
+  const logFile = join(dir, 'session.v4.jsonl.zstd')
+  const original = zlib.zstdCompressSync(Buffer.from(`${JSON.stringify({ n: 1, t: `key ${secret} end` })}\n`, 'utf8'))
+  await writeFile(logFile, original)
+  const backup = `${logFile}.dsh-session-purge.bak`
+  const fsp = await import('node:fs/promises')
+  let fileReads = 0
+  const io = {
+    readFile: (path) => {
+      // 1: the initial read, 2: the verification of the renamed live log.
+      if (path === logFile && ++fileReads === 2) return Promise.resolve(Buffer.from('corrupted after rename'))
+      return fsp.readFile(path)
+    },
+    writeFile: fsp.writeFile,
+    rename: fsp.rename,
+    rm: fsp.rm,
+  }
+  try {
+    await assert.rejects(
+      () => core.redactLogFile(logFile, { secrets: [secret], prefixes: [] }, io),
+      (error) => /写回校验失败/.test(error.message) && /已回滚原文件/.test(error.message),
+    )
+    assert.equal(fileReads, 2)
     assert.deepEqual(await readFile(logFile), original, 'the backup rollback must restore the original log')
     assert.equal(await exists(backup), false, 'the rollback consumes the backup')
+    assert.deepEqual((await readdir(dir)).filter((name) => name.includes('dsh-session-purge')), [])
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

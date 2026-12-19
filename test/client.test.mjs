@@ -2125,6 +2125,152 @@ test('auto-disclosure holds an already mounted view at startup and cancels held 
   assert.equal(nextRow.clicks, 0, 'a disposed runtime never clicks a held row')
 })
 
+test('auto-disclosure holds rows arriving during a mount wait and retargets when another view mounts', async () => {
+  const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
+  const { document, makeRow, FakeElement, FakeMutationObserver } = makeFakeDom()
+  const settle = async () => { for (let i = 0; i < 12; i++) await Promise.resolve() }
+  const timers = new Map()
+  let nextTimer = 1
+  const runtime = createAutoDisclosureRuntime({
+    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => 520000,
+    defer: (run) => queueMicrotask(run),
+    setTimeout: (run, ms) => { const id = nextTimer++; timers.set(id, { run, ms }); return id },
+    clearTimeout: (id) => { timers.delete(id) },
+  })
+  await settle()
+
+  const firstScroller = new FakeElement('div', { 'data-conversation-scroll': '' }, document)
+  const firstColumn = new FakeElement('div', { 'data-chat-flow': '' }, document)
+  const first = makeRow({ 'data-variant': 'think', 'data-state': 'running' }, { parent: firstColumn })
+  firstScroller.append(firstColumn)
+  document.body.append(firstScroller)
+  await settle()
+  assert.equal(first.clicks, 0)
+  assert.equal(timers.size, 1)
+  const staleFallback = [...timers.values()][0].run
+
+  // Streaming appends rows after the view-mounted batch but before the host
+  // has finished restoring that view: they wait in the same held pass.
+  const streaming = makeRow({ 'data-tool': 'cua', 'data-state': 'running' }, { parent: firstColumn })
+  await settle()
+  assert.equal(streaming.clicks, 0, 'a row appended during the hold is not expanded early')
+  assert.equal(timers.size, 1, 'ordinary rows reuse the mounted view hold instead of adding timers')
+
+  // Switching again replaces the hold: the previous view unmounts, its
+  // listener and timer are released, and its saved fallback becomes inert.
+  const secondScroller = new FakeElement('div', { 'data-conversation-scroll': '' }, document)
+  const secondColumn = new FakeElement('div', { 'data-chat-flow': '' }, document)
+  const second = makeRow({ 'data-tool': 'skill', 'data-state': 'running' }, { parent: secondColumn })
+  document.body.removeChild(firstScroller)
+  secondScroller.append(secondColumn)
+  document.body.append(secondScroller)
+  await settle()
+  assert.equal(firstScroller.listeners.get('scrollend')?.size, 0, 'the replaced view stops listening')
+  assert.equal(timers.size, 1, 'only the latest view keeps a fallback timer')
+  assert.equal(second.clicks, 0)
+  staleFallback()
+  await settle()
+  assert.equal(second.clicks, 0, 'the replaced view fallback cannot release the new hold')
+  assert.equal(timers.size, 1)
+
+  secondScroller.dispatchEvent('scrollend')
+  await settle()
+  assert.equal(first.clicks, 0, 'unmounted rows are skipped')
+  assert.equal(streaming.clicks, 0, 'unmounted rows are skipped')
+  assert.equal(second.clicks, 1, 'the latest view expands once its own scroll settles')
+  assert.equal(second.toggle.getAttribute('aria-expanded'), 'true')
+  assert.equal(timers.size, 0)
+  assert.equal(secondScroller.listeners.get('scrollend')?.size, 0)
+
+  const later = makeRow({ 'data-variant': 'think', 'data-state': 'running' }, { parent: secondColumn })
+  await settle()
+  assert.equal(later.clicks, 1)
+  assert.equal(timers.size, 0, 'the settled view needs no fallback for later rows')
+  runtime.dispose()
+})
+
+test('auto-disclosure falls back to the timeout when a flow has no conversation scrollport', async () => {
+  const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
+  const { document, makeRow, FakeElement, FakeMutationObserver } = makeFakeDom()
+  const settle = async () => { for (let i = 0; i < 12; i++) await Promise.resolve() }
+  const timers = new Map()
+  let nextTimer = 1
+  const runtime = createAutoDisclosureRuntime({
+    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => 530000,
+    defer: (run) => queueMicrotask(run),
+    setTimeout: (run, ms) => { const id = nextTimer++; timers.set(id, { run, ms }); return id },
+    clearTimeout: (id) => { timers.delete(id) },
+  })
+  await settle()
+
+  const wrapper = new FakeElement('div', {}, document)
+  const column = new FakeElement('div', { 'data-chat-flow': '' }, document)
+  const running = makeRow({ 'data-variant': 'think', 'data-state': 'running' }, { parent: column })
+  wrapper.append(column)
+  document.body.append(wrapper)
+  await settle()
+  assert.equal(running.clicks, 0)
+  assert.equal(timers.size, 1)
+  assert.equal(wrapper.listeners.get('scrollend')?.size ?? 0, 0, 'a non-scrollport parent is never listened to')
+  ;[...timers.values()][0].run()
+  await settle()
+  assert.equal(running.clicks, 1, 'the timeout alone releases a view without an owning scrollport')
+  assert.equal(running.toggle.getAttribute('aria-expanded'), 'true')
+  assert.equal(timers.size, 0)
+  runtime.dispose()
+})
+
+test('auto-disclosure holds the first rows that open an already mounted loading view', async () => {
+  const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
+  const { document, makeRow, FakeElement, FakeMutationObserver } = makeFakeDom()
+  const settle = async () => { for (let i = 0; i < 12; i++) await Promise.resolve() }
+  const timers = new Map()
+  let nextTimer = 1
+  const runtime = createAutoDisclosureRuntime({
+    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => 540000,
+    defer: (run) => queueMicrotask(run),
+    setTimeout: (run, ms) => { const id = nextTimer++; timers.set(id, { run, ms }); return id },
+    clearTimeout: (id) => { timers.delete(id) },
+  })
+  await settle()
+
+  // A cold session renders a ChatView column with its loading hint and no
+  // rows. The initial mount hold expires before history has opened the view.
+  const scroller = new FakeElement('div', { 'data-conversation-scroll': '' }, document)
+  const column = new FakeElement('div', { 'data-chat-flow': '' }, document)
+  const loading = new FakeElement('div', {}, document)
+  column.append(loading)
+  scroller.append(column)
+  document.body.append(scroller)
+  await settle()
+  assert.equal(timers.size, 1)
+  ;[...timers.values()][0].run()
+  await settle()
+  assert.equal(timers.size, 0, 'the empty loading view ends its initial mount hold')
+
+  // Opening replaces the hint with real rows inside the SAME column. This
+  // commit runs the host restore, so the first rows trigger a fresh hold.
+  column.removeChild(loading)
+  const running = makeRow({ 'data-variant': 'think', 'data-state': 'running' }, { parent: column })
+  await settle()
+  assert.equal(running.clicks, 0, 'the first open rows wait instead of clicking in the restore window')
+  assert.equal(running.toggle.getAttribute('aria-expanded'), 'false')
+  assert.equal(timers.size, 1, 'the first open rows get a fresh settle fallback')
+  scroller.dispatchEvent('scrollend')
+  await settle()
+  assert.equal(running.clicks, 1)
+  assert.equal(running.toggle.getAttribute('aria-expanded'), 'true')
+  assert.equal(timers.size, 0)
+
+  // Once content has been seen, later rows in this now-settled view are
+  // immediate and must not start another hold.
+  const later = makeRow({ 'data-tool': 'cua', 'data-state': 'running' }, { parent: column })
+  await settle()
+  assert.equal(later.clicks, 1)
+  assert.equal(timers.size, 0)
+  runtime.dispose()
+})
+
 /** [start, end] offsets of one `const NAME = { ... }` object literal. */
 function blockRange(text, marker) {
   const start = text.indexOf(marker)

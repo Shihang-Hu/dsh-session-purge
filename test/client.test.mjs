@@ -903,6 +903,7 @@ function makeFakeDom() {
       this.ownerDocument = document
       this.onClick = null
       this.disabled = false
+      this.focusCalls = []
     }
     get isConnected() { let node = this; while (node.parentNode) node = node.parentNode; return node === this.ownerDocument.body }
     getAttribute(name) { return this.attributes.has(name) ? this.attributes.get(name) : null }
@@ -950,7 +951,10 @@ function makeFakeDom() {
       this.ownerDocument.dispatch('click', this)
       this.onClick?.({ target: this, currentTarget: this })
     }
-    focus() { this.ownerDocument.activeElement = this }
+    focus(options) {
+      this.focusCalls.push(options)
+      this.ownerDocument.activeElement = this
+    }
     blur() { if (this.ownerDocument.activeElement === this) this.ownerDocument.activeElement = this.ownerDocument.body }
   }
 
@@ -1227,6 +1231,8 @@ test('the auto-disclosure runtime expands live step groups, collapses them when 
   assert.equal(live.clicks, 1)
   assert.equal(inner.toggle.getAttribute('aria-expanded'), 'true', 'the running row inside the group is evaluated too')
   assert.equal(document.activeElement, input, 'the header click focus() is undone; the composer keeps focus')
+  assert.deepEqual(live.button.focusCalls[0], { preventScroll: true }, 'the header is pre-focused without scrolling')
+  assert.deepEqual(input.focusCalls.at(-1), { preventScroll: true }, 'the restored reader focus does not scroll either')
   assert.equal(flat.button.getAttribute('aria-expanded'), 'false', 'a flat group (data-group-expanded-mode) is skipped')
   assert.equal(flat.clicks, 0)
   assert.equal(history.button.getAttribute('aria-expanded'), 'true', 'a historical reader-opened group is never touched')
@@ -1288,6 +1294,60 @@ test('the auto-disclosure runtime expands live step groups, collapses them when 
   assert.equal(flat.clicks, 0, 'flat groups stay excluded whatever their shimmer does')
   assert.equal(history.clicks, 1, 'historical groups stay untouched')
 
+  runtime.dispose()
+})
+
+test('auto-disclosure pre-focuses controls without scrolling and still clicks when focus is missing or throws', async () => {
+  const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
+  const { document, makeRow, FakeElement, FakeMutationObserver } = makeFakeDom()
+  const settle = async () => { for (let i = 0; i < 10; i++) await Promise.resolve() }
+  const clock = 300000
+  const input = new FakeElement('textarea', {}, document)
+  document.body.append(input)
+  document.activeElement = input
+
+  // The plugin pre-focuses the control with preventScroll before clicking; the
+  // host handler's own plain focus() then finds it already focused.
+  const normal = makeRow({ 'data-variant': 'think', 'data-state': 'running' }, { focusOnClick: true })
+  const order = []
+  const focus = normal.toggle.focus.bind(normal.toggle)
+  normal.toggle.focus = (options) => {
+    order.push(options?.preventScroll === true ? 'prefocus-preventScroll' : 'focus')
+    focus(options)
+  }
+  const click = normal.toggle.click.bind(normal.toggle)
+  normal.toggle.click = () => { order.push('click'); click() }
+
+  // A control without focus() (or with a throwing focus()) is still clicked.
+  const withoutFocus = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
+  withoutFocus.toggle.focus = undefined
+  const throwingFocus = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
+  throwingFocus.toggle.focus = () => { throw new Error('focus options unsupported') }
+
+  const runtime = createAutoDisclosureRuntime({
+    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => clock, defer: (run) => queueMicrotask(run),
+  })
+  await settle()
+
+  assert.deepEqual(order.slice(0, 2), ['prefocus-preventScroll', 'click'], 'the preventScroll focus happens before the click')
+  assert.equal(normal.clicks, 1)
+  assert.equal(normal.toggle.getAttribute('aria-expanded'), 'true')
+  assert.deepEqual(input.focusCalls, [{ preventScroll: true }], 'the reader focus is restored with preventScroll')
+  assert.equal(document.activeElement, input)
+  assert.equal(withoutFocus.clicks, 1, 'a control without focus() is still clicked')
+  assert.equal(withoutFocus.toggle.getAttribute('aria-expanded'), 'true')
+  assert.equal(throwingFocus.clicks, 1, 'a throwing focus() does not abort the click')
+  assert.equal(throwingFocus.toggle.getAttribute('aria-expanded'), 'true')
+  assert.equal(document.activeElement, input)
+
+  // With no meaningful focus beforehand, the control the host focused is blurred.
+  document.activeElement = document.body
+  const fromBody = makeRow({ 'data-variant': 'think', 'data-state': 'running' }, { focusOnClick: true })
+  await settle()
+  assert.equal(fromBody.clicks, 1)
+  assert.equal(fromBody.toggle.getAttribute('aria-expanded'), 'true')
+  assert.deepEqual(fromBody.toggle.focusCalls[0], { preventScroll: true })
+  assert.equal(document.activeElement, document.body, 'with no prior focus the clicked control is blurred')
   runtime.dispose()
 })
 

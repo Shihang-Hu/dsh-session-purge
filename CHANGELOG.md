@@ -3,6 +3,23 @@
 > 本记录自 0.3.4 起维护，更早版本的变更未录入。
 > 每条只记录用户可见结论与兼容/破坏性说明；测试流水、逐轮设计论证与"本轮未做的项"见 git 历史与 README。
 
+## 0.5.38 — 自动展开分组头后聊天视图不再停止跟随
+
+2026-12-19。纯客户端改动：更新已安装副本后重载页面即可，无需重启客户端。
+
+### 修复
+
+- **步骤分组头自动展开后，长思考流式输出期间聊天视图停止贴底跟随**：在可滚动长会话的 standard/compact「工作明细」模式下，运行中的步骤分组刚追加、外层聊天区尚未跟到新底部时，插件合成点击头部按钮；宿主 `onClick` 先 `focus()` 再展开分组，这次 `focus()` 会把半可见的分组头滚入视口。外层阅读区把这次滚动判为读者主动滚动（`movedByReader`），随后的滚动结束/采样将 `followingTail` 置假，而这一帧里分组展开带来的高度增长没有被 `ResizeObserver` 跟随（采样挂起时更直接跳过）；分组体内轮次多时体高最高 400 px，距底超过 25 px 阈值，外层便停在原处不再贴底（内层分组体仍正常跟随），直到分组折叠、内容缩短后才恢复。现在插件在点击前先对控件调用 `focus({ preventScroll: true })` 预置焦点，使宿主 handler 内的 `focus()` 成为空操作、不产生滚动；点击后的焦点恢复同样使用 `preventScroll`，无焦点前驱时仍 `blur()`，`focus` 缺失或抛错时照常完成点击并保持既有 fail-soft。插件不写 `scrollTop`，外层跟随仍完全交给宿主，不覆盖用户手动滚动；重试上限、手动点击判定与分组内行入队等其它行为不变。
+
+### 测试
+
+测试 102→103（客户端 29→30）：新增 auto-disclosure 焦点回归用例（点击前先 `focus({ preventScroll: true })` 且早于 click、读者焦点以 `preventScroll` 恢复、无焦点前驱时 `blur()`、`focus` 缺失/抛错时仍完成点击）；既有步骤分组头运行时用例补充 `preventScroll` 断言。另用真实 Edge CDP harness（新增 `focus=1`/`prefocus=1` 模拟）确认：普通 `focus()` 路径最终 `outerFollowingTail=false`、`outerFollow.following=false`（内层 `following=true`）；`prefocus=1` 路径最终 `outerFollowingTail=true`、`top=floor`。
+
+### 兼容
+
+- 纯客户端改动：更新已安装副本后重载页面即可，无需重启客户端；路由、宿主半与数据语义不变。
+- 复核宿主触点（安装版 0.3.0-rc.4，2026-12-19）：`ChatGroupSeat` 头部按钮 `onClick` 先 `focus()` 再 `toggle()`（`ProcessGroupHeader`）；聊天阅读区 `ChatReading` 的 `followingTail` 跟随状态机（`onScroll` 的读者滚动采样、`onResize` 在采样挂起时跳过跟随、`flushSample` 的 25 px 阈值）。修复依赖 `focus({ preventScroll: true })` 预置焦点使随后的普通 `focus()` 不再滚动；若宿主改版移除该行为或先于预置焦点滚动，可能静默失效。极老环境不支持 `preventScroll` 时仍能完成点击与焦点恢复，但滚动问题可能保留。该修复**尚未真机验证**（仅以移植宿主逻辑的 Edge CDP harness 与假 DOM 单测验证）。
+
 ## 0.5.37 — 步骤分组头自动展开、开关并入「会话清理」面板
 
 2026-12-19。纯客户端改动：更新已安装副本后重载页面即可，无需重启客户端。

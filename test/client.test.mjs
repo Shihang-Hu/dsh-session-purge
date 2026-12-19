@@ -870,6 +870,63 @@ test('the cleanup panel renders the conversation display switch as its bottom bl
   assert.equal(labels.length, 1, 'only one settings panel root heading remains')
 })
 
+test('the display switch drives the runtime through the preference setter and its watcher', async () => {
+  const { plugin } = loadBundle({ hasDocument: false })
+  const { setAutoDisclosureEnabled, startAutoDisclosure } = plugin.__internals
+  const { ctx, registered, effects } = applyContext(makeLocale('zh'))
+  plugin.apply(ctx)
+
+  // The rendered checkbox's real onChange turns the module preference off.
+  const tree = registered[1].component()
+  const inputs = []
+  const walk = (node) => {
+    if (node === null || node === undefined || typeof node !== 'object') return
+    if (Array.isArray(node)) { for (const child of node) walk(child); return }
+    if (node.type === 'input') inputs.push(node)
+    for (const child of node.children ?? []) walk(child)
+  }
+  walk(tree)
+  const checkbox = inputs.find((node) => node.props?.type === 'checkbox')
+  assert.notEqual(checkbox, undefined)
+  checkbox.props.onChange({ target: { checked: false } })
+  assert.equal(setAutoDisclosureEnabled(false), false)
+
+  const { document, makeRow, FakeMutationObserver } = makeFakeDom()
+  const settle = async () => { for (let i = 0; i < 12; i++) await Promise.resolve() }
+  let clock = 470000
+  // Starts from the module preference the checkbox just stored: off.
+  const dispose = startAutoDisclosure({
+    document, MutationObserver: FakeMutationObserver, now: () => clock, defer: (run) => queueMicrotask(run),
+  })
+  const row = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
+  await settle()
+  assert.equal(row.clicks, 0, 'a runtime started while the checkbox preference is off does not observe or click')
+  assert.equal(row.toggle.getAttribute('aria-expanded'), 'false')
+
+  // The checkbox's onChange(true) calls this setter; the live runtime must
+  // receive it through the watcher registry without any reload.
+  assert.equal(setAutoDisclosureEnabled(true), true)
+  await settle()
+  assert.equal(row.clicks, 1, 'turning the preference on immediately starts the existing runtime')
+  assert.equal(row.toggle.getAttribute('aria-expanded'), 'true')
+
+  // Turning it off again stops automatic actions at once.
+  assert.equal(setAutoDisclosureEnabled(false), false)
+  row.root.setAttribute('data-state', 'ok')
+  await settle()
+  assert.equal(row.toggle.getAttribute('aria-expanded'), 'true', 'turning the preference off stops automatic collapse immediately')
+  assert.equal(row.clicks, 1)
+
+  // The effect disposer unregisters the watcher as well as disposing the runtime.
+  dispose()
+  const late = makeRow({ 'data-tool': 'skill', 'data-inspect-scope': '', 'data-state': 'running' })
+  assert.equal(setAutoDisclosureEnabled(true), true)
+  clock += 1000
+  await settle()
+  assert.equal(late.clicks, 0, 'a disposed runtime is no longer notified by the preference setter')
+  effects.find((item) => item.label === 'session-purge: auto-disclosure')?.dispose()
+})
+
 /**
  * Minimal browser-shaped DOM for the auto-disclosure runtime: attributes, tree
  * queries, synthetic clicks and a synchronous MutationObserver. Only the
@@ -904,6 +961,8 @@ function makeFakeDom() {
       this.onClick = null
       this.disabled = false
       this.focusCalls = []
+      this.blurCalls = 0
+      this.scrollCalls = 0
     }
     get isConnected() { let node = this; while (node.parentNode) node = node.parentNode; return node === this.ownerDocument.body }
     getAttribute(name) { return this.attributes.has(name) ? this.attributes.get(name) : null }
@@ -921,7 +980,7 @@ function makeFakeDom() {
     }
     append(...children) {
       for (const child of children) { child.parentNode = this; this.children.push(child) }
-      this.ownerDocument.childrenAdded(this, children)
+      this.ownerDocument.childrenChanged(this, children, [])
       return this
     }
     removeChild(child) {
@@ -929,7 +988,7 @@ function makeFakeDom() {
       if (index < 0) return child
       this.children.splice(index, 1)
       child.parentNode = null
-      this.ownerDocument.childrenAdded(this, [])
+      this.ownerDocument.childrenChanged(this, [], [child])
       return child
     }
     matches(selector) { return matches(this, selector) }
@@ -947,15 +1006,37 @@ function makeFakeDom() {
       return found
     }
     querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null }
+    contains(node) {
+      for (let current = node; current; current = current.parentNode) if (current === this) return true
+      return false
+    }
     click() {
-      this.ownerDocument.dispatch('click', this)
-      this.onClick?.({ target: this, currentTarget: this })
+      const event = {
+        type: 'click', target: this, currentTarget: this, defaultPrevented: false, _stopped: false,
+        preventDefault() { this.defaultPrevented = true },
+        stopPropagation() { this._stopped = true },
+      }
+      this.ownerDocument.dispatchPhase('click', event, true)
+      if (!event._stopped) this.onClick?.(event)
+      if (!event._stopped) {
+        event.currentTarget = this.ownerDocument
+        this.ownerDocument.dispatchPhase('click', event, false)
+      }
     }
     focus(options) {
       this.focusCalls.push(options)
+      const previous = this.ownerDocument.activeElement
+      if (previous && previous !== this) previous.blur()
+      // Model Chromium: focusing an unfocused element scrolls it into view
+      // unless preventScroll was requested; focusing the active element again
+      // (the host handler after a prefocus) does not scroll.
+      if (previous !== this && options?.preventScroll !== true) this.scrollCalls += 1
       this.ownerDocument.activeElement = this
     }
-    blur() { if (this.ownerDocument.activeElement === this) this.ownerDocument.activeElement = this.ownerDocument.body }
+    blur() {
+      this.blurCalls += 1
+      if (this.ownerDocument.activeElement === this) this.ownerDocument.activeElement = this.ownerDocument.body
+    }
   }
 
   class FakeDocument {
@@ -972,12 +1053,22 @@ function makeFakeDom() {
       this.listeners.get(key).add(listener)
     }
     removeEventListener(type, listener, capture) { this.listeners.get(`${type}:${capture === true}`)?.delete(listener) }
-    dispatch(type, target) { for (const listener of [...(this.listeners.get(`${type}:true`) ?? [])]) listener({ type, target }) }
+    dispatchPhase(type, event, capture) {
+      for (const listener of [...(this.listeners.get(`${type}:${capture === true}`) ?? [])]) listener(event)
+    }
+    dispatch(type, target, extra = {}) {
+      const event = { type, target, ...extra }
+      this.dispatchPhase(type, event, true)
+      this.dispatchPhase(type, event, false)
+      return event
+    }
     attributeChanged(target, name) {
       if (target.isConnected) this.observer?.record({ type: 'attributes', target, attributeName: name })
     }
-    childrenAdded(target, added) {
-      if (target.isConnected) this.observer?.record({ type: 'childList', target, addedNodes: [...added] })
+    childrenChanged(target, added, removed) {
+      if (target.isConnected) {
+        this.observer?.record({ type: 'childList', target, addedNodes: [...added], removedNodes: [...removed] })
+      }
     }
   }
 
@@ -999,15 +1090,17 @@ function makeFakeDom() {
   document.body = body
   document.documentElement = body
   document.activeElement = body
-  const makeRow = (attributes, { buttonToggle = false, focusOnClick = false, parent } = {}) => {
+  const makeRow = (attributes, { buttonToggle = false, focusOnClick = false, parent, expandable = true } = {}) => {
     const root = new FakeElement('div', attributes, document)
     const disclosure = new FakeElement('div', {}, document)
     const header = new FakeElement('div', { 'data-disclosure-header': '' }, document)
-    const rowEl = new FakeElement('div', buttonToggle
+    const rowEl = new FakeElement('div', !expandable
       ? { 'data-disclosure-row': '' }
-      : { 'data-disclosure-row': '', role: 'button', tabindex: '0', 'aria-expanded': 'false' }, document)
+      : buttonToggle
+        ? { 'data-disclosure-row': '' }
+        : { 'data-disclosure-row': '', role: 'button', tabindex: '0', 'aria-expanded': 'false' }, document)
     let toggle = rowEl
-    if (buttonToggle) {
+    if (buttonToggle && expandable) {
       toggle = new FakeElement('button', { type: 'button', 'aria-label': 'Question', 'aria-expanded': 'false' }, document)
       rowEl.append(toggle)
     }
@@ -1029,6 +1122,16 @@ function makeFakeDom() {
       setExpanded(toggle.getAttribute('aria-expanded') !== 'true')
       if (focusOnClick) toggle.focus()
     }
+    if (expandable && !buttonToggle) {
+      rowEl.onKeyDown = (event) => {
+        if (event.key !== 'Enter' && event.key !== ' ') return
+        event.preventDefault?.()
+        setExpanded(toggle.getAttribute('aria-expanded') !== 'true')
+      }
+    }
+    row.rowEl = rowEl
+    row.header = header
+    row.disclosure = disclosure
     return row
   }
   const makeGroup = ({ flat = false, live = true, focusOnClick = false } = {}) => {
@@ -1193,6 +1296,66 @@ test('the auto-disclosure runtime caps retries per row and never clicks on a tim
   runtime.dispose()
 })
 
+test('auto-disclosure counts only dispatched clicks and gives collapse its own retry budget', async () => {
+  const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
+  const { document, makeRow, FakeMutationObserver } = makeFakeDom()
+  const settle = async () => { for (let i = 0; i < 10; i++) await Promise.resolve() }
+  let clock = 70000
+  const flaky = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
+  let attempts = 0
+  // The host ignores the first two expand clicks and honors the third.
+  flaky.toggle.onClick = () => {
+    attempts += 1
+    flaky.clicks += 1
+    if (attempts >= 3) flaky.setExpanded(flaky.toggle.getAttribute('aria-expanded') !== 'true')
+  }
+  const runtime = createAutoDisclosureRuntime({
+    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => clock, defer: (run) => queueMicrotask(run),
+  })
+  await settle()
+  assert.equal(flaky.clicks, 1, 'first expand attempt is ignored by the host')
+  assert.equal(flaky.toggle.getAttribute('aria-expanded'), 'false')
+  clock += 500
+  flaky.root.setAttribute('data-state', 'preparing')
+  await settle()
+  assert.equal(flaky.clicks, 1, 'no retry inside one second')
+  clock += 600
+  flaky.root.setAttribute('data-state', 'running')
+  await settle()
+  assert.equal(flaky.clicks, 2, 'second attempt after the interval is still ignored')
+  clock += 1000
+  flaky.root.setAttribute('data-state', 'preparing')
+  await settle()
+  assert.equal(flaky.clicks, 3, 'third attempt is honored')
+  assert.equal(flaky.toggle.getAttribute('aria-expanded'), 'true')
+
+  // The successful expansion reset the budget: collapse is attempted instead
+  // of being starved by the three clicks the expansion already consumed.
+  flaky.root.setAttribute('data-state', 'ok')
+  await settle()
+  assert.equal(flaky.toggle.getAttribute('aria-expanded'), 'false', 'the owned row still collapses after retried expansion')
+  assert.equal(flaky.clicks, 4, 'one collapse click after the three expand attempts')
+
+  // A disabled control receives no click; that non-attempt neither burns the
+  // budget nor throttles the next mutation.
+  const disabled = makeRow({ 'data-tool': 'cua', 'data-state': 'running' })
+  disabled.toggle.disabled = true
+  await settle()
+  assert.equal(disabled.clicks, 0, 'a disabled control is not clicked')
+  assert.equal(disabled.toggle.getAttribute('aria-expanded'), 'false')
+  assert.equal(runtime.trackedCount, 0, 'the untracked row is released after the undeliverable click')
+  disabled.toggle.disabled = false
+  disabled.root.setAttribute('data-state', 'preparing')
+  await settle()
+  assert.equal(disabled.clicks, 1, 'the next mutation can click immediately without a burned attempt')
+  assert.equal(disabled.toggle.getAttribute('aria-expanded'), 'true')
+  disabled.root.setAttribute('data-state', 'ok')
+  await settle()
+  assert.equal(disabled.toggle.getAttribute('aria-expanded'), 'false')
+  assert.equal(disabled.clicks, 2)
+  runtime.dispose()
+})
+
 test('the auto-disclosure runtime expands live step groups, collapses them when the shimmer goes, and respects manual clicks', async () => {
   const { plugin } = loadBundle({ hasDocument: false })
   const { createAutoDisclosureRuntime, autoDisclosureGroupState } = plugin.__internals
@@ -1297,58 +1460,507 @@ test('the auto-disclosure runtime expands live step groups, collapses them when 
   runtime.dispose()
 })
 
-test('auto-disclosure pre-focuses controls without scrolling and still clicks when focus is missing or throws', async () => {
+test('auto-disclosure pre-focuses only step-group headers and still clicks when focus is missing or throws', async () => {
   const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
-  const { document, makeRow, FakeElement, FakeMutationObserver } = makeFakeDom()
-  const settle = async () => { for (let i = 0; i < 10; i++) await Promise.resolve() }
+  const { document, makeRow, makeGroup, FakeElement, FakeMutationObserver } = makeFakeDom()
+  const settle = async () => { for (let i = 0; i < 12; i++) await Promise.resolve() }
   const clock = 300000
   const input = new FakeElement('textarea', {}, document)
   document.body.append(input)
   document.activeElement = input
 
-  // The plugin pre-focuses the control with preventScroll before clicking; the
-  // host handler's own plain focus() then finds it already focused.
-  const normal = makeRow({ 'data-variant': 'think', 'data-state': 'running' }, { focusOnClick: true })
+  // An ordinary DisclosureRow toggle never focuses itself in the host. The
+  // plugin must not pre-focus it: that needless blur→focus pair is what ends
+  // an in-progress IME composition.
+  const normal = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
   const order = []
-  const focus = normal.toggle.focus.bind(normal.toggle)
-  normal.toggle.focus = (options) => {
-    order.push(options?.preventScroll === true ? 'prefocus-preventScroll' : 'focus')
-    focus(options)
-  }
   const click = normal.toggle.click.bind(normal.toggle)
   normal.toggle.click = () => { order.push('click'); click() }
-
-  // A control without focus() (or with a throwing focus()) is still clicked.
+  // A future host handler that does focus is still compensated afterwards,
+  // without any pre-focus on the plugin's side.
+  const hostFocuses = makeRow({ 'data-variant': 'think', 'data-state': 'running' }, { focusOnClick: true })
+  // Missing/throwing focus() on an ordinary row is irrelevant: it is never called.
   const withoutFocus = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
   withoutFocus.toggle.focus = undefined
   const throwingFocus = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
-  throwingFocus.toggle.focus = () => { throw new Error('focus options unsupported') }
+  throwingFocus.toggle.focus = () => { throw new Error('focus should not be called on a plain disclosure') }
+
+  // Only the step-group header is pre-focused (its host handler calls
+  // focus() before toggling). Missing/throwing focus() must not abort its click.
+  const header = makeGroup({ live: true, focusOnClick: false })
+  const headerFocus = []
+  const rawFocus = header.button.focus.bind(header.button)
+  header.button.focus = (options) => {
+    headerFocus.push(options?.preventScroll === true ? 'preventScroll' : 'plain')
+    rawFocus(options)
+  }
+  const headerWithoutFocus = makeGroup({ live: true })
+  headerWithoutFocus.button.focus = undefined
+  const headerThrowing = makeGroup({ live: true })
+  headerThrowing.button.focus = () => { throw new Error('focus options unsupported') }
 
   const runtime = createAutoDisclosureRuntime({
     document, MutationObserver: FakeMutationObserver, enabled: true, now: () => clock, defer: (run) => queueMicrotask(run),
   })
   await settle()
 
-  assert.deepEqual(order.slice(0, 2), ['prefocus-preventScroll', 'click'], 'the preventScroll focus happens before the click')
+  assert.deepEqual(order, ['click'], 'the ordinary row is clicked with no pre-focus call before it')
+  assert.deepEqual(normal.toggle.focusCalls, [], 'an ordinary DisclosureRow control is never focused by the plugin')
   assert.equal(normal.clicks, 1)
   assert.equal(normal.toggle.getAttribute('aria-expanded'), 'true')
-  assert.deepEqual(input.focusCalls, [{ preventScroll: true }], 'the reader focus is restored with preventScroll')
-  assert.equal(document.activeElement, input)
+  assert.equal(hostFocuses.clicks, 1)
+  assert.equal(hostFocuses.toggle.getAttribute('aria-expanded'), 'true')
+  assert.deepEqual(hostFocuses.toggle.focusCalls, [undefined], 'only the host handler focused that row')
+  assert.deepEqual(withoutFocus.toggle.focusCalls, [], 'focus is not called on a plain disclosure')
   assert.equal(withoutFocus.clicks, 1, 'a control without focus() is still clicked')
   assert.equal(withoutFocus.toggle.getAttribute('aria-expanded'), 'true')
-  assert.equal(throwingFocus.clicks, 1, 'a throwing focus() does not abort the click')
+  assert.equal(throwingFocus.clicks, 1, 'a throwing focus() does not abort a plain disclosure click')
   assert.equal(throwingFocus.toggle.getAttribute('aria-expanded'), 'true')
+
+  assert.deepEqual(headerFocus, ['preventScroll'], 'the group header is pre-focused with preventScroll before its click')
+  assert.equal(header.button.scrollCalls, 0, 'the preventScroll prefocus makes the host focus() a no-op with no scroll')
+  assert.equal(header.clicks, 1)
+  assert.equal(header.button.getAttribute('aria-expanded'), 'true')
+  assert.equal(headerWithoutFocus.clicks, 1, 'a group header without focus() is still clicked')
+  assert.equal(headerWithoutFocus.button.getAttribute('aria-expanded'), 'true')
+  assert.equal(headerThrowing.clicks, 1, 'a throwing focus() does not abort a group header click')
+  assert.equal(headerThrowing.button.getAttribute('aria-expanded'), 'true')
+  assert.deepEqual(
+    input.focusCalls,
+    [{ preventScroll: true }, { preventScroll: true }],
+    'the host-focusing row click and the group header prefocus both restore the composer with preventScroll',
+  )
   assert.equal(document.activeElement, input)
 
-  // With no meaningful focus beforehand, the control the host focused is blurred.
+  // With no meaningful focus beforehand, the group header the host focused is blurred.
   document.activeElement = document.body
-  const fromBody = makeRow({ 'data-variant': 'think', 'data-state': 'running' }, { focusOnClick: true })
+  const fromBody = makeGroup({ live: true, focusOnClick: true })
   await settle()
   assert.equal(fromBody.clicks, 1)
-  assert.equal(fromBody.toggle.getAttribute('aria-expanded'), 'true')
-  assert.deepEqual(fromBody.toggle.focusCalls[0], { preventScroll: true })
+  assert.equal(fromBody.button.getAttribute('aria-expanded'), 'true')
+  assert.deepEqual(fromBody.button.focusCalls[0], { preventScroll: true })
+  assert.equal(fromBody.button.scrollCalls, 0)
   assert.equal(document.activeElement, document.body, 'with no prior focus the clicked control is blurred')
   runtime.dispose()
+})
+
+test('auto-disclosure covers every collapsible host tool row and skips non-tool or non-collapsible status rows', async () => {
+  const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
+  const { document, makeRow, FakeElement, FakeMutationObserver } = makeFakeDom()
+  const settle = async () => { for (let i = 0; i < 12; i++) await Promise.resolve() }
+  const clock = 350000
+  const input = new FakeElement('textarea', {}, document)
+  document.body.append(input)
+  document.activeElement = input
+
+  // Root attributes verified against installed DSH 0.3.0-rc.4 tool views.
+  // skill/present/cordis_define/cua lack data-variant; the bash sample lacks
+  // data-tool; generic ToolRow carries both data-inspect-scope and data-tool.
+  const shapes = [
+    ['skill', { 'data-inspect-scope': '', 'data-tool': 'skill', 'data-state': 'running' }],
+    ['present', { 'data-tool': 'present', 'data-inspect-scope': '', 'data-state': 'running' }],
+    ['cordis_define', { 'data-inspect-scope': '', 'data-tool': 'cordis_define', 'data-state': 'running' }],
+    ['cua', { 'data-tool': 'cua', 'data-state': 'running' }],
+    ['bash sample', { 'data-inspect-scope': '', 'data-sample': 'bash', 'data-variant': 'bash', 'data-state': 'running' }],
+    ['generic ToolRow', { 'data-inspect-scope': '', 'data-variant': 'write', 'data-tool': 'write', 'data-state': 'running' }],
+  ]
+  const rows = shapes.map(([name, attributes]) => ({ name, row: makeRow(attributes) }))
+  // Same data-tool/data-state shape, but CordisCallHeader is never expandable:
+  // no DisclosureRow toggle exists, so the card must be left alone.
+  const nonCollapsible = makeRow({ 'data-tool': 'cordis_stop', 'data-state': 'running' }, { expandable: false })
+  // Non-tool process rows (slash-command status, agent-team command) are out
+  // of scope even though they also have running states and DisclosureRows.
+  const commandStatus = makeRow({ 'data-variant': 'others', 'data-state': 'running' })
+  const teamCommand = makeRow({ 'data-team-command': '', 'data-state': 'running' })
+
+  const runtime = createAutoDisclosureRuntime({
+    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => clock, defer: (run) => queueMicrotask(run),
+  })
+  await settle()
+  for (const { name, row } of rows) {
+    assert.equal(row.toggle.getAttribute('aria-expanded'), 'true', `${name} expands while running`)
+    assert.equal(row.clicks, 1, `${name} is clicked open once`)
+    assert.deepEqual(row.toggle.focusCalls, [], `${name} is never pre-focused`)
+  }
+  assert.equal(document.activeElement, input, 'opening dedicated tool rows leaves the composer focused')
+  assert.equal(nonCollapsible.clicks, 0, 'a non-expandable tool card is never clicked')
+  assert.equal(nonCollapsible.toggle.getAttribute('aria-expanded'), null)
+  assert.equal(commandStatus.clicks, 0, 'a slash-command status row is not a tool call target')
+  assert.equal(commandStatus.toggle.getAttribute('aria-expanded'), 'false')
+  assert.equal(teamCommand.clicks, 0, 'an agent-team command row is not a tool call target')
+  assert.equal(teamCommand.toggle.getAttribute('aria-expanded'), 'false')
+
+  for (const { row } of rows) row.root.setAttribute('data-state', 'ok')
+  await settle()
+  for (const { name, row } of rows) {
+    assert.equal(row.toggle.getAttribute('aria-expanded'), 'false', `${name} collapses when settled`)
+    assert.equal(row.clicks, 2, `${name} gets one expand and one collapse click`)
+  }
+
+  // A manual click on a newly covered dedicated row still takes it over.
+  const manualSkill = makeRow({ 'data-inspect-scope': '', 'data-tool': 'skill', 'data-state': 'running' })
+  await settle()
+  assert.equal(manualSkill.toggle.getAttribute('aria-expanded'), 'true')
+  assert.equal(manualSkill.clicks, 1)
+  manualSkill.toggle.click()
+  await settle()
+  assert.equal(manualSkill.toggle.getAttribute('aria-expanded'), 'false')
+  manualSkill.root.setAttribute('data-state', 'ok')
+  await settle()
+  assert.equal(manualSkill.toggle.getAttribute('aria-expanded'), 'false', 'a touched skill row stays as the reader left it')
+  assert.equal(manualSkill.clicks, 2, 'one plugin expand + one reader click, no automatic collapse')
+  runtime.dispose()
+})
+
+test('auto-disclosure defers automatic clicks during IME composition and rescans after compositionend', async () => {
+  const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
+  const { document, makeRow, makeGroup, FakeElement, FakeMutationObserver } = makeFakeDom()
+  const settle = async () => { for (let i = 0; i < 14; i++) await Promise.resolve() }
+  const clock = 400000
+  const input = new FakeElement('textarea', {}, document)
+  document.body.append(input)
+  document.activeElement = input
+
+  // compositionend is observed in the capture phase; the rescan must wait for
+  // a task so the composer's own event handlers finish before focus moves.
+  const postEventTasks = []
+  const runPostEventTasks = async () => {
+    while (postEventTasks.length > 0) {
+      postEventTasks.shift()()
+      await settle()
+    }
+  }
+  const runtime = createAutoDisclosureRuntime({
+    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => clock, defer: (run) => queueMicrotask(run),
+    deferTask: (run) => { postEventTasks.push(run) },
+  })
+  await settle()
+
+  // Rows that become active while the reader is composing wait without a
+  // click, focus move, attempt count or blur; compositionend triggers a rescan.
+  document.dispatch('compositionstart', input)
+  const running = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
+  const freshGroup = makeGroup({ live: true, focusOnClick: true })
+  await settle()
+  assert.equal(running.toggle.getAttribute('aria-expanded'), 'false', 'no expand click while composing')
+  assert.equal(running.clicks, 0)
+  assert.equal(freshGroup.button.getAttribute('aria-expanded'), 'false', 'no group header click while composing')
+  assert.equal(freshGroup.clicks, 0)
+  assert.deepEqual(freshGroup.button.focusCalls, [], 'the header is not even pre-focused while composing')
+  assert.equal(document.activeElement, input)
+  assert.equal(input.blurCalls, 0, 'the composer is never blurred while composing')
+
+  document.dispatch('compositionend', input)
+  await settle()
+  assert.equal(running.clicks, 0, 'the rescan waits until the compositionend event dispatch has finished')
+  assert.equal(postEventTasks.length, 1)
+  await runPostEventTasks()
+  assert.equal(running.toggle.getAttribute('aria-expanded'), 'true', 'the deferred Think row expands after compositionend')
+  assert.equal(running.clicks, 1)
+  assert.equal(freshGroup.button.getAttribute('aria-expanded'), 'true', 'the deferred group expands after compositionend')
+  assert.equal(freshGroup.clicks, 1)
+  assert.equal(document.activeElement, input, 'focus is restored after the deferred group click')
+
+  // Rows already opened by the plugin also wait to collapse until the
+  // composition commits; both rows keep their state during a long composition.
+  document.dispatch('compositionstart', input)
+  running.root.setAttribute('data-state', 'ok')
+  freshGroup.setLive(false)
+  await settle()
+  assert.equal(running.toggle.getAttribute('aria-expanded'), 'true', 'an expanded row does not collapse mid-composition')
+  assert.equal(running.clicks, 1)
+  assert.equal(freshGroup.button.getAttribute('aria-expanded'), 'true', 'an expanded group does not collapse mid-composition')
+  assert.equal(freshGroup.clicks, 1)
+  assert.equal(document.activeElement, input)
+
+  document.dispatch('compositionend', input)
+  await settle()
+  assert.equal(running.clicks, 1, 'collapse also waits for the post-event rescan')
+  await runPostEventTasks()
+  assert.equal(running.toggle.getAttribute('aria-expanded'), 'false')
+  assert.equal(running.clicks, 2)
+  assert.equal(freshGroup.button.getAttribute('aria-expanded'), 'false')
+  assert.equal(freshGroup.clicks, 2)
+  assert.equal(document.activeElement, input)
+
+  // Turning the switch off during a composition clears queued auto work, but
+  // the passive composition listener keeps tracking the real IME state.
+  // Turning it on again before compositionend must still defer until commit.
+  document.dispatch('compositionstart', input)
+  const resumed = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
+  await settle()
+  assert.equal(resumed.clicks, 0)
+  runtime.setEnabled(false)
+  assert.equal(resumed.toggle.getAttribute('aria-expanded'), 'false')
+  runtime.setEnabled(true)
+  await settle()
+  assert.equal(resumed.clicks, 0, 're-enabling while the composition is still active does not click early')
+  assert.equal(resumed.toggle.getAttribute('aria-expanded'), 'false')
+  document.dispatch('compositionend', input)
+  await settle()
+  assert.equal(resumed.clicks, 0, 'the deferred row still waits for the post-event task')
+  await runPostEventTasks()
+  assert.equal(resumed.toggle.getAttribute('aria-expanded'), 'true', 'the real compositionend releases the deferred row')
+  assert.equal(resumed.clicks, 1)
+  runtime.dispose()
+})
+
+test('auto-disclosure respects manual choices made while the switch is off', async () => {
+  const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
+  const { document, makeRow, FakeMutationObserver } = makeFakeDom()
+  const settle = async () => { for (let i = 0; i < 12; i++) await Promise.resolve() }
+  const clock = 415000
+  const runtime = createAutoDisclosureRuntime({
+    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => clock, defer: (run) => queueMicrotask(run),
+  })
+  await settle()
+
+  // Plugin-opened row: the reader collapses it while the switch is off. It
+  // must not be reopened on re-enable nor collapsed later as plugin-owned.
+  const closedWhileOff = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
+  await settle()
+  assert.equal(closedWhileOff.toggle.getAttribute('aria-expanded'), 'true')
+  assert.equal(closedWhileOff.clicks, 1)
+  runtime.setEnabled(false)
+  closedWhileOff.toggle.click()
+  await settle()
+  assert.equal(closedWhileOff.toggle.getAttribute('aria-expanded'), 'false')
+  assert.equal(closedWhileOff.clicks, 2, 'one plugin expand + one reader click while off')
+  runtime.setEnabled(true)
+  await settle()
+  assert.equal(closedWhileOff.toggle.getAttribute('aria-expanded'), 'false', 're-enabling does not reopen a row the reader closed while off')
+  assert.equal(closedWhileOff.clicks, 2)
+  closedWhileOff.root.setAttribute('data-state', 'ok')
+  await settle()
+  assert.equal(closedWhileOff.toggle.getAttribute('aria-expanded'), 'false')
+  assert.equal(closedWhileOff.clicks, 2)
+
+  // Reader closes then reopens a plugin-opened row while off: on re-enable it
+  // is open by the reader's choice and must not be auto-collapsed at settle.
+  const reopenedWhileOff = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
+  await settle()
+  assert.equal(reopenedWhileOff.toggle.getAttribute('aria-expanded'), 'true')
+  runtime.setEnabled(false)
+  reopenedWhileOff.toggle.click()
+  reopenedWhileOff.toggle.click()
+  await settle()
+  assert.equal(reopenedWhileOff.toggle.getAttribute('aria-expanded'), 'true')
+  assert.equal(reopenedWhileOff.clicks, 3)
+  runtime.setEnabled(true)
+  await settle()
+  reopenedWhileOff.root.setAttribute('data-state', 'ok')
+  await settle()
+  assert.equal(reopenedWhileOff.toggle.getAttribute('aria-expanded'), 'true', 'a reader-reopened row stays open after it settles')
+  assert.equal(reopenedWhileOff.clicks, 3, 'no automatic collapse click on a manually reopened row')
+
+  // A row first seen while off: the reader opens then deliberately closes it.
+  // Re-enabling must not auto-expand it again.
+  runtime.setEnabled(false)
+  const freshWhileOff = makeRow({ 'data-tool': 'skill', 'data-inspect-scope': '', 'data-state': 'running' })
+  freshWhileOff.toggle.click()
+  freshWhileOff.toggle.click()
+  await settle()
+  assert.equal(freshWhileOff.toggle.getAttribute('aria-expanded'), 'false')
+  assert.equal(freshWhileOff.clicks, 2)
+  runtime.setEnabled(true)
+  await settle()
+  assert.equal(freshWhileOff.toggle.getAttribute('aria-expanded'), 'false', 'a row the reader left closed while off is not auto-expanded on re-enable')
+  assert.equal(freshWhileOff.clicks, 2)
+  runtime.dispose()
+})
+
+test('auto-disclosure keeps an expanded row or group open while keyboard focus is inside its content', async () => {
+  const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
+  const { document, makeRow, makeGroup, FakeElement, FakeMutationObserver } = makeFakeDom()
+  const settle = async () => { for (let i = 0; i < 12; i++) await Promise.resolve() }
+  const clock = 425000
+  const input = new FakeElement('textarea', {}, document)
+  document.body.append(input)
+  document.activeElement = input
+  const runtime = createAutoDisclosureRuntime({
+    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => clock, defer: (run) => queueMicrotask(run),
+  })
+  await settle()
+  const row = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
+  const group = makeGroup({ live: true, focusOnClick: true })
+  await settle()
+  assert.equal(row.toggle.getAttribute('aria-expanded'), 'true')
+  assert.equal(group.button.getAttribute('aria-expanded'), 'true')
+
+  // The reader tabbed into a control inside the open body without clicking
+  // or pressing a key on the disclosure header: no touched flag yet.
+  const rowBodyButton = new FakeElement('button', {}, document)
+  row.root.children[0].append(rowBodyButton)
+  rowBodyButton.focus()
+  assert.equal(document.activeElement, rowBodyButton)
+  row.root.setAttribute('data-state', 'ok')
+  await settle()
+  assert.equal(row.toggle.getAttribute('aria-expanded'), 'true', 'the row is not collapsed out from under keyboard focus')
+  assert.equal(row.clicks, 1, 'the plugin issues no collapse click while focus is in the body')
+  assert.equal(document.activeElement, rowBodyButton, 'the focused body control stays focused')
+  assert.equal(runtime.trackedCount, 1, 'the finished row is released from tracked; only the live group remains')
+
+  const groupBodyButton = new FakeElement('button', {}, document)
+  group.root.append(groupBodyButton)
+  groupBodyButton.focus()
+  assert.equal(document.activeElement, groupBodyButton)
+  group.setLive(false)
+  await settle()
+  assert.equal(group.button.getAttribute('aria-expanded'), 'true', 'the group is not collapsed out from under keyboard focus')
+  assert.equal(group.clicks, 1)
+  assert.equal(document.activeElement, groupBodyButton)
+  assert.equal(runtime.trackedCount, 0)
+
+  // A later manual header click still belongs to the reader (and closes it).
+  row.toggle.click()
+  await settle()
+  assert.equal(row.toggle.getAttribute('aria-expanded'), 'false')
+  assert.equal(row.clicks, 2)
+  runtime.dispose()
+})
+
+test('auto-disclosure counts only real disclosure activations as manual takeover', async () => {
+  const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
+  const { document, makeRow, FakeElement, FakeMutationObserver } = makeFakeDom()
+  const settle = async () => { for (let i = 0; i < 12; i++) await Promise.resolve() }
+  const clock = 435000
+  const runtime = createAutoDisclosureRuntime({
+    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => clock, defer: (run) => queueMicrotask(run),
+  })
+  await settle()
+
+  // ask_user_question: only the leading button toggles; the summary text is
+  // inside the header but clicking it changes nothing, so it is not a takeover.
+  const question = makeRow(
+    { 'data-inspect-scope': '', 'data-variant': 'others', 'data-tool': 'ask_user_question', 'data-state': 'running' },
+    { buttonToggle: true },
+  )
+  await settle()
+  assert.equal(question.toggle.getAttribute('aria-expanded'), 'true')
+  question.rowEl.click()
+  await settle()
+  assert.equal(question.toggle.getAttribute('aria-expanded'), 'true')
+  question.root.setAttribute('data-state', 'ok')
+  await settle()
+  assert.equal(question.toggle.getAttribute('aria-expanded'), 'false', 'a summary click does not stop the automatic collapse')
+  assert.equal(question.clicks, 2)
+
+  // The question row's panel action lives in the header, calls
+  // stopPropagation and does not toggle: it must not count as a takeover.
+  const withPanel = makeRow(
+    { 'data-inspect-scope': '', 'data-variant': 'others', 'data-tool': 'ask_user_question', 'data-state': 'running' },
+    { buttonToggle: true },
+  )
+  await settle()
+  const panelButton = new FakeElement('button', {}, document)
+  let panelOpened = 0
+  panelButton.onClick = (event) => { event.stopPropagation(); panelOpened += 1 }
+  withPanel.rowEl.append(panelButton)
+  panelButton.click()
+  await settle()
+  assert.equal(panelOpened, 1)
+  assert.equal(withPanel.toggle.getAttribute('aria-expanded'), 'true')
+  withPanel.root.setAttribute('data-state', 'ok')
+  await settle()
+  assert.equal(withPanel.toggle.getAttribute('aria-expanded'), 'false', 'the panel action leaves automatic ownership intact')
+  assert.equal(withPanel.clicks, 2)
+
+  // ToolRow summary links sit inside the row-click control but stop the click
+  // from reaching the host row toggle. They are navigation, not takeover.
+  const linked = makeRow({ 'data-inspect-scope': '', 'data-variant': 'read', 'data-tool': 'read', 'data-state': 'running' })
+  await settle()
+  const link = new FakeElement('a', { href: '#' }, document)
+  let linkFollows = 0
+  link.onClick = (event) => { event.stopPropagation(); linkFollows += 1 }
+  linked.rowEl.append(link)
+  link.click()
+  await settle()
+  assert.equal(linkFollows, 1)
+  assert.equal(linked.toggle.getAttribute('aria-expanded'), 'true')
+  linked.root.setAttribute('data-state', 'ok')
+  await settle()
+  assert.equal(linked.toggle.getAttribute('aria-expanded'), 'false', 'a stopped summary link does not take the row over')
+  assert.equal(linked.clicks, 2)
+
+  // Real keyboard activation of the row control is a takeover: Enter closes
+  // the running row, and settling later must neither reopen nor click it.
+  for (const key of ['Enter', ' ']) {
+    const keyboard = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
+    await settle()
+    assert.equal(keyboard.toggle.getAttribute('aria-expanded'), 'true')
+    const event = {
+      type: 'keydown', key, target: keyboard.toggle, currentTarget: keyboard.toggle, defaultPrevented: false,
+      preventDefault() { this.defaultPrevented = true }, stopPropagation() {},
+    }
+    keyboard.toggle.onKeyDown?.(event)
+    document.dispatchPhase('keydown', event, false)
+    await settle()
+    assert.equal(event.defaultPrevented, true, `host handles ${key === ' ' ? 'Space' : key}`)
+    assert.equal(keyboard.toggle.getAttribute('aria-expanded'), 'false', 'the reader closed the row by keyboard')
+    keyboard.root.setAttribute('data-state', 'ok')
+    await settle()
+    assert.equal(keyboard.toggle.getAttribute('aria-expanded'), 'false', 'the keyboard-touched row stays closed')
+    assert.equal(keyboard.clicks, 1, 'no automatic collapse or reopen click after keyboard takeover')
+  }
+  runtime.dispose()
+})
+
+test('auto-disclosure releases tracked rows on removal-only mutations, including whole detached wrappers', async () => {
+  const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
+  const { document, makeRow, FakeElement, FakeMutationObserver } = makeFakeDom()
+  const settle = async () => { for (let i = 0; i < 10; i++) await Promise.resolve() }
+  const clock = 450000
+  const runtime = createAutoDisclosureRuntime({
+    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => clock, defer: (run) => queueMicrotask(run),
+  })
+  await settle()
+  assert.equal(runtime.trackedCount, 0)
+
+  // Finished history never gets a strong tracked entry in the first place.
+  const history = makeRow({ 'data-tool': 'present', 'data-state': 'ok' })
+  history.setExpanded(true)
+  await settle()
+  assert.equal(history.clicks, 0)
+  assert.equal(runtime.trackedCount, 0, 'settled historical rows never enter the tracked Map')
+
+  // Rows mounted inside a wrapper: the removal batch adds no candidate node,
+  // so only the removedNodes path can release the strong tracked entries.
+  const wrapper = new FakeElement('div', {}, document)
+  const think = makeRow({ 'data-variant': 'think', 'data-state': 'running' }, { parent: wrapper })
+  const skill = makeRow({ 'data-inspect-scope': '', 'data-tool': 'skill', 'data-state': 'running' }, { parent: wrapper })
+  document.body.append(wrapper)
+  await settle()
+  assert.equal(runtime.trackedCount, 2)
+  assert.equal(think.toggle.getAttribute('aria-expanded'), 'true')
+  assert.equal(skill.toggle.getAttribute('aria-expanded'), 'true')
+  document.body.removeChild(wrapper)
+  await settle()
+  assert.equal(runtime.trackedCount, 0, 'removing the wrapper drops both tracked descendants immediately')
+
+  // A tracked candidate removed as the root of the removal batch is dropped too.
+  const direct = makeRow({ 'data-tool': 'present', 'data-state': 'running' })
+  await settle()
+  assert.equal(runtime.trackedCount, 1)
+  document.body.removeChild(direct.root)
+  await settle()
+  assert.equal(runtime.trackedCount, 0)
+
+  // A running row is tracked only while it needs ownership; the successful
+  // automatic collapse releases it as well.
+  const ephemeral = makeRow({ 'data-tool': 'cua', 'data-state': 'running' })
+  await settle()
+  assert.equal(runtime.trackedCount, 1)
+  ephemeral.root.setAttribute('data-state', 'ok')
+  await settle()
+  assert.equal(ephemeral.toggle.getAttribute('aria-expanded'), 'false')
+  assert.equal(ephemeral.clicks, 2)
+  assert.equal(runtime.trackedCount, 0, 'a settled and collapsed row is released from tracked')
+
+  const last = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
+  await settle()
+  assert.equal(runtime.trackedCount, 1)
+  runtime.dispose()
+  assert.equal(runtime.trackedCount, 0, 'dispose still clears everything')
 })
 
 /** [start, end] offsets of one `const NAME = { ... }` object literal. */

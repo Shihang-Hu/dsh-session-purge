@@ -3,6 +3,38 @@
 > 本记录自 0.3.4 起维护，更早版本的变更未录入。
 > 每条只记录用户可见结论与兼容/破坏性说明；测试流水、逐轮设计论证与"本轮未做的项"见 git 历史与 README。
 
+## 0.5.39 — 修复自动展开的输入法/焦点回归，补齐专用工具行与清理
+
+2026-12-20。纯客户端改动：更新已安装副本后重载页面即可，无需重启客户端。
+
+### 修复
+
+- **自动展开/折叠打断中文输入法组合（0.5.38 引入的回归）**：0.5.38 为所有自动点击统一加了点击前预聚焦，普通 Think/工具行的自动点击因此会把焦点从输入框移走再恢复；在真实 Chromium 中失焦会立即 `compositionend` 并提交未确认的拼音，恢复焦点不能恢复组合输入。现在只有宿主 handler 会自行 `focus()` 的**步骤分组头**保留 `focus({ preventScroll: true })` 预置焦点（避免把半可见的分组头滚入视口、打断外层贴底跟随）；普通 `DisclosureRow` 控件宿主点击时从不聚焦，插件也不再预聚焦，只在点击确实移走焦点（例如未来宿主 handler 主动 focus）时用 `preventScroll` 恢复。另在 `document` 捕获阶段跟踪 `compositionstart`/`compositionend`：真实组合期间所有自动点击（行展开/折叠、分组头）一律暂缓且不消耗重试额度，`compositionend` 后在下一个宏任务补扫，让输入框/编辑器的 compositionend 处理器先完成再移动焦点；关闭再开启开关不会丢失仍在进行的组合状态。
+- **专用工具行覆盖不完整**：原选择器 `[data-inspect-scope][data-variant][data-state]` 漏掉没有 `data-variant` 的专用工具视图。现改为 `[data-variant="think"][data-state], [data-tool][data-state], [data-sample][data-state], [data-program-call][data-state], [data-step-process]`，覆盖通用 `ToolRow`、`QuestionToolRow`、`SkillRow`、`PresentRow`、`CordisDefineRow`、`CuaActionRow`（`cua` 动作，原审核未列出）、独立 bash 样本（无 `data-tool`，改按 `data-sample`）与 `ProgramCallRow`。安装版 0.3.0-rc.4 中运行期真正已有折叠控件的专用缺口是 `cordis_define`（已有源码/输出）与 `cua`（已有参数/输出），现会随运行自动展开并在结束后折叠；`skill`/`present` 运行期宿主本身不渲染 DisclosureRow 控件，只在结算后才有，插件不对无控件行做任何事。始终不可折叠的 `cordis_run`/`cordis_stop`/`cordis_undefine`、非折叠卡片 `schedule_create` 以及非工具的行（斜杠命令状态、agent-team 命令、`data-retry-row`、自管理的 `workflow-run`）均不会收到点击。
+- **整块卸载后 `tracked` 强引用未及时释放**：`childList` 的 `removedNodes` 中的断连候选（含整棵被移除的包装子树）现在立即从 `tracked`、待处理队列与组合延迟集合删除，不再依赖下一次可能永远不会被调度的 `flush()`；重新启用时也会清掉已断连条目。
+- **自动折叠可能抢走展开内容里的键盘焦点**：焦点位于行/分组已展开内容内部（如复制、检查、链接或内层控件）时跳过本次折叠，将该行/分组交还读者并释放跟踪条目；不再把焦点从内容中移走或让宿主的 `useSearchableHidden` 保护失效后再卸载/隐藏焦点元素。
+- **非开关控件被误记为手动接管**：手动接管监听改到 `click`/`keydown` 冒泡阶段，并且只认真正激活 DisclosureRow 控件（行点击控件、前导按钮或步骤分组头本身及其内部触发切换的后代，含 Enter/Space）。点击摘要中的文件链接、`ask_user_question` 的「打开面板」按钮（`stopPropagation` 或位于前导按钮之外）不再让插件永久放弃该行；键盘 Enter/Space 的接管路径补上测试。
+- **关闭开关期间的手动选择被覆盖**：停用只断开 DOM 观察、停止自动点击与待执行补扫，被动的 click/keydown/composition 监听保留到 dispose。关闭期间读者把插件展开的行折叠/重新展开，或对新建行做出选择，重新开启后都按手动接管保留，不再被立即重新展开或被继续当作插件所有而自动折叠；真实组合状态也跨停用/重启保留。
+- **重试额度被成功展开耗尽且未派发点击也扣额**：只统计实际派发的点击（控件 disabled、缺少 click 或抛错不计数、不节流下一次变更）；成功展开后重置计数，使随后的折叠仍有独立的至多 3 次尝试，避免前两次展开被宿主临时忽略、第三次成功后永远不折叠。
+- **无 `ctx.effect` 的降级分支泄漏观察器**：该分支不再启动自动展开运行时，避免没有清理句柄时永久保留观察器与监听器。
+
+### 优化
+
+- `MutationObserver` 额外观察 `data-group-expanded-mode`，分组在平铺/可折叠模式间切换时也能及时重新评估。
+- `tracked` 不再为历史行、已打开但非插件所有或无需动作的行建立强引用条目，并在成功折叠、稳定后无需动作、暂停期间已结束、移除与 dispose 时释放；只保留运行中或仍需归属记录的行/分组，降低长会话的常驻内存与每次清理遍历成本。
+- 观察器启动失败时断开已构造的实例；`createAutoDisclosureRuntime` 暴露只读 `trackedCount` 供测试断言清理。
+- 开关说明补齐「行与分组」「点击或按键操作」「输入法组合期间暂缓自动操作」；README 中英文与 `docs/semantics*.md` 同步行为、触点与限制，明确不覆盖的非工具行、`skill`/`present` 运行期无控件的事实，以及偏好不跨多标签同步的剩余限制。
+
+### 测试
+
+测试 103→111（客户端 30→38，新增 8 条）：仅步骤分组头预聚焦与假 Chromium 的 `preventScroll` 不滚动模型；`skill`/`present`/`cordis_define`/`cua`/bash 样本/通用 ToolRow 覆盖以及不可折叠、非工具行跳过；IME 组合期间暂缓所有自动点击、`compositionend` 后宏任务补扫、关闭/重开保留组合状态；关闭期间手动折叠/重新展开/新建行的选择在重新启用后保持；焦点在展开内容内时跳过折叠；仅真实控件激活算接管（摘要点击、`stopPropagation` 的问答按钮/文件链接不误记，Enter/Space 生效）；removal-only 释放整棵子树、历史行不建条目、折叠后释放；未派发点击不扣额度与展开成功重置额度；以及 checkbox 真实 `onChange` → 偏好 setter → watcher → 运行时即时启停。另用真实 Edge 159.0.4402.72（headless + CDP）加载实际 `lib/client.js` 运行时，在 `contenteditable` 输入框上以原生 IME 组合验证 15/15 项（组合期间零点击/零 blur/零提前 `compositionend`，提交后补展开、再次组合期间保持展开、提交后折叠并恢复焦点、removal-only `trackedCount=0`）；审核探针与本轮脚本、输出保存在开发交接附件中，不随 npm 包发布。
+
+### 兼容
+
+- 纯客户端改动：更新已安装副本后重载页面即可，无需重启客户端；路由、宿主半与数据语义不变。
+- 复核宿主触点（安装版 0.3.0-rc.4，2026-12-19–20）：`DisclosureRow` 只有 `expandOnRowClick` 时整行可切换，否则只有前导 button；摘要内链接与问答面板按钮会 `stopPropagation`；`SkillRow`/`PresentRow` 运行期无控件；`CordisDefineRow` 与 `CuaActionRow` 具有 `data-tool`+`data-state` 且运行期已有可折叠控件；`CordisRunRow`/`CordisActionRow` 的 header 始终 `expandable=false`；`ChatGroupSeat` 头部 `onClick` 先 `focus()` 再 `toggle()`。仍为未文档化 DOM 契约，宿主改版可能让功能静默不生效，不影响面板其它功能。
+- 已知未做：真实 DSH 桌面输入框内的中文输入法人工端到端验收；同一浏览器多标签/多窗口间 `localStorage` 偏好的 `storage` 事件同步（DSH Desktop 单窗口不受影响）。
+
 ## 0.5.38 — 自动展开分组头后聊天视图不再停止跟随
 
 2026-12-19。纯客户端改动：更新已安装副本后重载页面即可，无需重启客户端。

@@ -39,6 +39,16 @@ ctx.emit('api-session/removed')                  → 通知全部客户端刷新
 - 仅"运行中"拒绝（409）；对**当前在界面中打开（驻留）**的会话执行时对话框会给出警告（脱敏只改磁盘日志，界面可能仍显示旧内容），但不阻断——宿主不拦截（界面状态未验证）；
 - 依赖 Node ≥ 24.9 的 zstd API（DSH 0.2.2 基线；脱敏不再做运行时降级）。
 
+## 对话显示：自动展开与折叠（客户端）
+
+- **范围**：仅运行中的 Think 行（`[data-variant="think"][data-state]`）、可折叠工具调用卡片（`[data-tool][data-state]`、bash 样本 `[data-sample][data-state]`、程序调用 `[data-program-call][data-state]`）与 standard/compact 下活跃的步骤分组头（`[data-step-process]` 且无 `data-group-expanded-mode`，头部 `button[data-process-activity][aria-expanded]` 内有 `[data-shimmer]` 表示运行中）。`cordis_run`/`cordis_stop`/`cordis_undefine`、`schedule_create` 与无 DisclosureRow 控件的行不会触发任何点击；`skill`/`present` 运行期没有宿主折叠控件，只有结算后才有，因此不参与自动展开。重试状态行、命令状态行、agent-team 命令与自管理 `workflow-run` 面板不在范围内。
+- **决策**：状态为 `preparing`/`running` 且折叠→展开；状态为 `ok`/`error`/`stopped`（分组为 `data-shimmer` 消失）且当前展开、由本插件展开、未被手动接管→折叠；其余一律不点。历史行/历史分组不触碰；已打开但非本插件展开的行在结束后保持打开。
+- **手动优先**：只有真实激活该行/分组的 DisclosureRow 控件（点击控件本身或内部触发切换的元素、对控件按 Enter/Space）才记为接管；摘要中的文件链接、问答面板按钮等停止传播或位于控件外的子元素不记；已展开内容内的键盘焦点也会阻止自动折叠并视为接管。开关关闭时仍保留被动的 click/keydown/composition 监听，手动选择在重新开启后继续有效。
+- **焦点与输入法**：普通 DisclosureRow 控件不预聚焦（宿主不会因点击而聚焦它们）；只有步骤分组头在点击前 `focus({preventScroll:true})`，使宿主 handler 的同步 `focus()` 不滚动，点击后若焦点被移走则用 `preventScroll` 恢复（无有效前驱则 `blur()`）。`document` 捕获阶段跟踪 `compositionstart`/`compositionend`：组合期间所有自动点击暂缓且不计重试；`compositionend` 后下一个宏任务再补扫（先让编辑器的 compositionend 处理器完成）。关闭开关取消待执行的补扫，但保留真实组合状态到 `compositionend`。
+- **观察与清理**：`MutationObserver` 观察 `data-state`、`data-expanded`、`aria-expanded`、`data-shimmer`、`data-group-expanded-mode` 与 `childList`（`subtree`），微任务合并；启动与重新开启各做一次全量扫描。新增节点只在其子树查询并把 `closest` 命中的候选入队；`removedNodes` 中的断连候选（含整棵被移除的包装子树）立即从 `tracked`/待处理/组合延迟集合删除。`tracked` 只为正在运行或仍需归属记录的行/分组建条目，历史行不建，成功折叠、稳定且无需动作、被移除或 dispose 时释放。
+- **重试与幂等**：同一元素同一动作 1 秒内不重试；只统计实际派发的点击（控件 disabled、无 click 或抛错不扣额度）；成功展开后重置计数，折叠最多再有 3 次尝试；不会用定时器轮询，唯一的一次性定时任务是 `compositionend` 后的宏任务补扫。
+- **开关**：`localStorage['dsh.session-purge.auto-disclosure']` 为 `'0'` 才关闭，其余（缺失/非法值）视为开启；默认开启。`ctx.effect` 缺失时不启动观察器（避免无清理句柄泄漏）；无 DOM 时静默跳过。偏好不跨浏览器标签同步（未监听 `storage` 事件）。
+
 ## 目录结构与接口
 
 ```
@@ -51,7 +61,7 @@ dsh-session-purge/
 ├── icon.svg              # 插件管理器图标
 ├── docs/semantics*.md    # 本文件的两种语言版本
 ├── test/purge.test.mjs   # 宿主半单元测试（假 ctx + 临时 DSH home）
-└── test/client.test.mjs  # 客户端半 headless 测试（bundle 契约 + 纯函数，无 DOM）
+└── test/client.test.mjs  # 客户端半 headless 测试（bundle 契约 + 纯函数 + 最小假 DOM，无渲染器/真实浏览器）
 ```
 
 四个路由注册在 `ctx.connection.fetch`，由 DSH 统一执行 Host/Origin 校验、浏览器/API Peer 认证，并且只允许 owner Peer 调用；插件不再维护自己的 loopback/Origin 判断。

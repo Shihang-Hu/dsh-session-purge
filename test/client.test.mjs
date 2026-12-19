@@ -107,22 +107,20 @@ test('the bundle registers the plugin contract under the expected id', () => {
   assert.equal(typeof plugin.__internals, 'object')
 })
 
-test('apply registers both settings sections and the redact overlay', () => {
+test('apply registers the settings panel and the redact overlay', () => {
   const { plugin } = loadBundle()
   const { ctx, injected, registered } = applyContext(makeLocale('zh'))
 
   plugin.apply(ctx)
 
-  assert.deepEqual(injected, ['shell.overlay', 'settings.section', 'settings.section'])
+  assert.deepEqual(injected, ['shell.overlay', 'settings.section'])
+  assert.equal(registered.length, 2, 'the conversation display switch is not a separate settings section anymore')
+  assert.equal(registered.some((item) => item.meta.id === 'session-purge-disclosure'), false)
   assert.deepEqual(registered[0].meta, { name: 'shell.overlay', id: 'session-purge-redact', order: 121 })
   const { label, ...settingsMeta } = registered[1].meta
   assert.deepEqual(settingsMeta, { name: 'settings.section', id: 'session-purge', order: 45 })
   assert.equal(typeof label, 'function', 'the settings nav label must be a locale-following thunk')
   assert.equal(label(), '会话清理')
-  const { label: disclosureLabel, ...disclosureMeta } = registered[2].meta
-  assert.deepEqual(disclosureMeta, { name: 'settings.section', id: 'session-purge-disclosure', order: 46 })
-  assert.equal(typeof disclosureLabel, 'function', 'the conversation display label must follow the language too')
-  assert.equal(disclosureLabel(), '对话显示')
   for (const item of registered) assert.equal(typeof item.component, 'function')
 })
 
@@ -136,9 +134,7 @@ test('apply takes the language from the locale service and the nav label follows
 
   plugin.apply(ctx)
   const label = registered[1].meta.label
-  const disclosureLabel = registered[2].meta.label
   assert.equal(label(), '会话清理', 'the active service language wins over the served lang="en"')
-  assert.equal(disclosureLabel(), '对话显示')
   assert.equal(plugin.__internals.tr('刷新'), '刷新')
   assert.equal(effects.length, 2)
   assert.equal(effects[0].label, 'session-purge: locale')
@@ -149,11 +145,9 @@ test('apply takes the language from the locale service and the nav label follows
   // even while no panel component is mounted to subscribe on its own.
   locale.setActive('en')
   assert.equal(label(), 'Session cleanup')
-  assert.equal(disclosureLabel(), 'Conversation display')
   assert.equal(plugin.__internals.tr('刷新'), 'Refresh')
   locale.setActive('zh')
   assert.equal(label(), '会话清理')
-  assert.equal(disclosureLabel(), '对话显示')
   assert.equal(plugin.__internals.tr('刷新'), '刷新')
 
   // Cordis disposes the effect on unload; a stale listener must not survive.
@@ -814,28 +808,66 @@ test('the auto-disclosure preference defaults on and stores only 1/0 under its o
   assert.equal(writeAutoDisclosure(undefined, storage), false, 'only an explicit true turns it on')
 })
 
-test('apply wires the conversation display section and a DOM observer effect that survives a missing DOM', () => {
+test('the conversation display switch lives inside the cleanup panel and apply survives a missing DOM', () => {
   // No document at all, and a document without body/MutationObserver: both
-  // must leave apply happy and hand ctx.effect a cleanup function.
+  // must leave apply happy and hand ctx.effect a cleanup function. The switch
+  // is no longer a separate settings section: only the cleanup section is
+  // registered, while the observer effect keeps running for the plugin lifetime.
   for (const options of [{ hasDocument: false }, {}]) {
     const { plugin } = loadBundle(options)
     const { ctx, injected, registered, effects } = applyContext(makeLocale('zh'))
     assert.doesNotThrow(() => plugin.apply(ctx))
-    assert.deepEqual(injected, ['shell.overlay', 'settings.section', 'settings.section'])
-    assert.equal(registered.length, 3)
-    const disclosure = registered[2].meta
-    assert.deepEqual(Object.keys(disclosure).sort(), ['id', 'label', 'name', 'order'])
-    assert.equal(disclosure.name, 'settings.section')
-    assert.equal(disclosure.id, 'session-purge-disclosure')
-    assert.equal(disclosure.order, 46)
-    assert.equal(typeof disclosure.label, 'function')
-    assert.equal(disclosure.label(), '对话显示')
-    assert.equal(typeof registered[2].component, 'function')
+    assert.deepEqual(injected, ['shell.overlay', 'settings.section'])
+    assert.equal(registered.length, 2)
+    assert.deepEqual(registered.map((item) => item.meta.id), ['session-purge-redact', 'session-purge'])
+    assert.equal(registered.some((item) => item.meta.id === 'session-purge-disclosure'), false, 'no separate settings section')
     assert.deepEqual(effects.map((item) => item.label), ['session-purge: locale', 'session-purge: auto-disclosure'])
     assert.equal(typeof effects[1].dispose, 'function')
     assert.doesNotThrow(() => effects[1].dispose())
     assert.doesNotThrow(() => effects[1].dispose())
   }
+})
+
+test('the cleanup panel renders the conversation display switch as its bottom block, checked by default', () => {
+  const { plugin } = loadBundle()
+  const { ctx, registered } = applyContext(makeLocale('zh'))
+  plugin.apply(ctx)
+
+  // PurgePanel is a plain function component; the headless React stub lets us
+  // call it once and inspect the element tree without a renderer or DOM.
+  const tree = registered[1].component()
+  const leaves = []
+  const inputs = []
+  const walk = (node) => {
+    if (node === null || node === undefined || node === true || node === false) return
+    if (Array.isArray(node)) { for (const child of node) walk(child); return }
+    if (typeof node !== 'object') { leaves.push(String(node)); return }
+    if (node.type === 'input') inputs.push(node)
+    for (const child of node.children ?? []) walk(child)
+  }
+  walk(tree)
+
+  const checkbox = inputs.find((node) => node.props?.type === 'checkbox')
+  assert.notEqual(checkbox, undefined, 'the cleanup panel must render the display checkbox')
+  assert.equal(checkbox.props.checked, true, 'default on')
+  assert.equal(typeof checkbox.props.onChange, 'function')
+  const labelIndex = leaves.indexOf('运行中自动展开思考与工具调用，完成后自动折叠')
+  const titleIndex = leaves.indexOf('对话显示')
+  const resetIndex = leaves.indexOf('重置页面 UI 布局')
+  assert.notEqual(labelIndex, -1, 'the checkbox label is rendered')
+  assert.notEqual(titleIndex, -1, 'the block title is rendered')
+  assert.notEqual(resetIndex, -1, 'the layout reset block is still rendered')
+  assert.ok(resetIndex < titleIndex, 'the conversation display block comes after the layout reset block')
+  assert.ok(titleIndex < labelIndex, 'the block title precedes its checkbox label')
+  assert.notEqual(
+    leaves.find((text) => text.startsWith('开启后，正在运行的思考与工具调用')),
+    undefined,
+    'the explanation sentence is rendered too',
+  )
+  // The new block is inside the same panel tree as the existing reset block,
+  // i.e. not a second settings section: the whole tree has one root panel.
+  const labels = leaves.filter((text) => text === '会话清理')
+  assert.equal(labels.length, 1, 'only one settings panel root heading remains')
 })
 
 /**
@@ -891,6 +923,14 @@ function makeFakeDom() {
       this.ownerDocument.childrenAdded(this, children)
       return this
     }
+    removeChild(child) {
+      const index = this.children.indexOf(child)
+      if (index < 0) return child
+      this.children.splice(index, 1)
+      child.parentNode = null
+      this.ownerDocument.childrenAdded(this, [])
+      return child
+    }
     matches(selector) { return matches(this, selector) }
     closest(selector) {
       let node = this
@@ -929,8 +969,12 @@ function makeFakeDom() {
     }
     removeEventListener(type, listener, capture) { this.listeners.get(`${type}:${capture === true}`)?.delete(listener) }
     dispatch(type, target) { for (const listener of [...(this.listeners.get(`${type}:true`) ?? [])]) listener({ type, target }) }
-    attributeChanged(target, name) { this.observer?.record({ type: 'attributes', target, attributeName: name }) }
-    childrenAdded(target, added) { this.observer?.record({ type: 'childList', target, addedNodes: [...added] }) }
+    attributeChanged(target, name) {
+      if (target.isConnected) this.observer?.record({ type: 'attributes', target, attributeName: name })
+    }
+    childrenAdded(target, added) {
+      if (target.isConnected) this.observer?.record({ type: 'childList', target, addedNodes: [...added] })
+    }
   }
 
   class FakeMutationObserver {
@@ -951,7 +995,7 @@ function makeFakeDom() {
   document.body = body
   document.documentElement = body
   document.activeElement = body
-  const makeRow = (attributes, { buttonToggle = false, focusOnClick = false } = {}) => {
+  const makeRow = (attributes, { buttonToggle = false, focusOnClick = false, parent } = {}) => {
     const root = new FakeElement('div', attributes, document)
     const disclosure = new FakeElement('div', {}, document)
     const header = new FakeElement('div', { 'data-disclosure-header': '' }, document)
@@ -966,7 +1010,7 @@ function makeFakeDom() {
     header.append(rowEl)
     disclosure.append(header)
     root.append(disclosure)
-    body.append(root)
+    ;(parent ?? body).append(root)
     const row = { root, toggle, clicks: 0 }
     const setExpanded = (expanded) => {
       toggle.setAttribute('aria-expanded', expanded ? 'true' : 'false')
@@ -983,7 +1027,39 @@ function makeFakeDom() {
     }
     return row
   }
-  return { document, makeRow, FakeElement, FakeMutationObserver }
+  const makeGroup = ({ flat = false, live = true, focusOnClick = false } = {}) => {
+    const root = new FakeElement('div', flat
+      ? { 'data-step-process': '', 'data-group-expanded-mode': '', 'data-chat-group-key': 'flat' }
+      : { 'data-step-process': '', 'data-chat-group-key': 'group' }, document)
+    const headerWrap = new FakeElement('div', {}, document)
+    const button = new FakeElement('button', {
+      type: 'button', 'data-process-activity': 'thinking', 'aria-expanded': 'false', 'aria-controls': 'body',
+    }, document)
+    const shimmer = new FakeElement('span', live ? { 'data-shimmer': '' } : {}, document)
+    const decoration = new FakeElement('span', { 'aria-hidden': 'true' }, document)
+    if (live) shimmer.append(decoration)
+    button.append(shimmer)
+    headerWrap.append(button)
+    root.append(headerWrap)
+    body.append(root)
+    const group = { root, button, shimmer, decoration, clicks: 0 }
+    button.onClick = () => {
+      group.clicks += 1
+      button.setAttribute('aria-expanded', button.getAttribute('aria-expanded') === 'true' ? 'false' : 'true')
+      if (focusOnClick) button.focus()
+    }
+    group.setLive = (next) => {
+      if (next) {
+        shimmer.setAttribute('data-shimmer', '')
+        if (!shimmer.children.includes(decoration)) shimmer.append(decoration)
+      } else {
+        shimmer.removeAttribute('data-shimmer')
+        if (shimmer.children.includes(decoration)) shimmer.removeChild(decoration)
+      }
+    }
+    return group
+  }
+  return { document, makeRow, makeGroup, FakeElement, FakeMutationObserver }
 }
 
 test('the auto-disclosure runtime expands running rows, collapses only its own and restores focus', async () => {
@@ -1110,6 +1186,108 @@ test('the auto-disclosure runtime caps retries per row and never clicks on a tim
   await blip('running')
   await blip('preparing')
   assert.equal(stubborn.clicks, 3, 'the per-element cap is final')
+  runtime.dispose()
+})
+
+test('the auto-disclosure runtime expands live step groups, collapses them when the shimmer goes, and respects manual clicks', async () => {
+  const { plugin } = loadBundle({ hasDocument: false })
+  const { createAutoDisclosureRuntime, autoDisclosureGroupState } = plugin.__internals
+  const { document, makeRow, makeGroup, FakeElement, FakeMutationObserver } = makeFakeDom()
+  const settle = async () => { for (let i = 0; i < 14; i++) await Promise.resolve() }
+  const clock = 200000
+
+  // Pure header mapping: an active TextShimmer (`data-shimmer`) means live, its
+  // absence means settled, and a missing control is not a contract match.
+  assert.equal(autoDisclosureGroupState(undefined), null)
+  assert.equal(autoDisclosureGroupState({}), null)
+  const shimmerProbe = new FakeElement('button', { 'aria-expanded': 'false' }, document)
+  assert.equal(autoDisclosureGroupState(shimmerProbe), 'ok', 'no shimmer → settled')
+  shimmerProbe.append(new FakeElement('span', { 'data-shimmer': '' }, document))
+  assert.equal(autoDisclosureGroupState(shimmerProbe), 'running', 'shimmer inside the header → live')
+
+  const input = new FakeElement('textarea', {}, document)
+  document.body.append(input)
+  document.activeElement = input
+  // Already on screen before the plugin starts (standard work-details mode).
+  const live = makeGroup({ live: true, focusOnClick: true })
+  const inner = makeRow({ 'data-variant': 'think', 'data-state': 'running' }, { parent: live.root })
+  const flat = makeGroup({ flat: true, live: true })
+  const history = makeGroup({ live: false })
+  history.button.click() // a historical, reader-opened group before the plugin started
+  const manual = makeGroup({ live: true })
+  const closingByRemoval = makeGroup({ live: true })
+  const later = makeGroup({ live: false })
+
+  const runtime = createAutoDisclosureRuntime({
+    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => clock, defer: (run) => queueMicrotask(run),
+  })
+
+  await settle()
+  assert.equal(live.button.getAttribute('aria-expanded'), 'true', 'a live step group is expanded at startup')
+  assert.equal(live.clicks, 1)
+  assert.equal(inner.toggle.getAttribute('aria-expanded'), 'true', 'the running row inside the group is evaluated too')
+  assert.equal(document.activeElement, input, 'the header click focus() is undone; the composer keeps focus')
+  assert.equal(flat.button.getAttribute('aria-expanded'), 'false', 'a flat group (data-group-expanded-mode) is skipped')
+  assert.equal(flat.clicks, 0)
+  assert.equal(history.button.getAttribute('aria-expanded'), 'true', 'a historical reader-opened group is never touched')
+  assert.equal(history.clicks, 1, 'only the manual click before the plugin started')
+  assert.equal(manual.button.getAttribute('aria-expanded'), 'true')
+  assert.equal(closingByRemoval.button.getAttribute('aria-expanded'), 'true')
+  assert.equal(later.button.getAttribute('aria-expanded'), 'false', 'a settled group with no shimmer is not opened')
+  assert.equal(later.clicks, 0)
+
+  // shimmer appears → the group opens.
+  later.setLive(true)
+  await settle()
+  assert.equal(later.button.getAttribute('aria-expanded'), 'true', 'shimmer appearing opens the group')
+  assert.equal(later.clicks, 1)
+
+  // shimmer disappears → the untouched group collapses again.
+  later.setLive(false)
+  await settle()
+  assert.equal(later.button.getAttribute('aria-expanded'), 'false', 'losing the shimmer collapses the group')
+  assert.equal(later.clicks, 2)
+
+  // A reader click on the group header takes the group over for good.
+  manual.button.click()
+  await settle()
+  assert.equal(manual.button.getAttribute('aria-expanded'), 'false')
+  assert.equal(manual.clicks, 2, 'one plugin expand click + one reader click')
+  manual.setLive(false)
+  await settle()
+  assert.equal(manual.button.getAttribute('aria-expanded'), 'false', 'a manually touched group stays as the reader left it')
+  assert.equal(manual.clicks, 2, 'the plugin does not click a touched group again')
+
+  // The inner Think row settles and collapses by the existing row rules.
+  inner.root.setAttribute('data-state', 'ok')
+  await settle()
+  assert.equal(inner.toggle.getAttribute('aria-expanded'), 'false')
+  live.setLive(false)
+  await settle()
+  assert.equal(live.button.getAttribute('aria-expanded'), 'false', 'the untouched live group collapses when it closes')
+  assert.equal(live.clicks, 2)
+  assert.equal(document.activeElement, input)
+
+  // Removing the whole shimmer span is a pure childList removal (no attribute
+  // change): the removed-node path must still enqueue this group.
+  closingByRemoval.button.removeChild(closingByRemoval.shimmer)
+  await settle()
+  assert.equal(closingByRemoval.button.getAttribute('aria-expanded'), 'false', 'a removed shimmer span triggers the collapse')
+  assert.equal(closingByRemoval.clicks, 2)
+
+  // A live group mounted later brings its rows along (added-node subtree scan).
+  const fresh = makeGroup({ live: true })
+  const freshInner = makeRow({ 'data-variant': 'think', 'data-state': 'running' }, { parent: fresh.root })
+  await settle()
+  assert.equal(fresh.button.getAttribute('aria-expanded'), 'true', 'a newly mounted live group is expanded')
+  assert.equal(freshInner.toggle.getAttribute('aria-expanded'), 'true', 'its running row is expanded in the same pass')
+
+  // A flat group's later activity changes never make it a target either.
+  flat.setLive(false)
+  await settle()
+  assert.equal(flat.clicks, 0, 'flat groups stay excluded whatever their shimmer does')
+  assert.equal(history.clicks, 1, 'historical groups stay untouched')
+
   runtime.dispose()
 })
 

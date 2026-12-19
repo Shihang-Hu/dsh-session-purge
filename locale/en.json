@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Session cleanup",
-    "description": "Purge sessions (log, projection cache, workspace accounting, temp outputs, subagent cascade) or redact secrets inside session logs in place; grouped by workspace in Settings, with a batch delete for all archived sessions (independent of the current search/filter). Also adds a Conversation display setting that auto-expands running reasoning and tool calls, then auto-collapses the rows it expanded (manual actions win; on by default)."
+    "description": "Purge sessions (log, projection cache, workspace accounting, temp outputs, subagent cascade) or redact secrets inside session logs in place; grouped by workspace in Settings, with a batch delete for all archived sessions (independent of the current search/filter). At the bottom of the Session cleanup panel it also offers a Conversation display switch that auto-expands running reasoning, tool calls and live step groups, then auto-collapses only what it expanded (manual actions win; on by default)."
   }
 }

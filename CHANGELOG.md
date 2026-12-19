@@ -3,6 +3,29 @@
 > 本记录自 0.3.4 起维护，更早版本的变更未录入。
 > 每条只记录用户可见结论与兼容/破坏性说明；测试流水、逐轮设计论证与"本轮未做的项"见 git 历史与 README。
 
+## 0.5.37 — 步骤分组头自动展开、开关并入「会话清理」面板
+
+2026-12-19。纯客户端改动：更新已安装副本后重载页面即可，无需重启客户端。
+
+### 新增
+
+- **步骤分组头纳入自动展开/折叠**（standard/compact「工作明细」模式）：运行中轮次的步骤分组头（根 `[data-step-process]`，头部 `button[data-process-activity][aria-expanded]`，标题的 `TextShimmer` 活跃时带 `data-shimmer`）活跃时自动展开，活跃信号消失（`data-shimmer` 被移除、装饰子树被移除）后自动折叠；仅折叠由插件展开且未被用户手动点击/按键接管的分组。平铺分组（根带 `data-group-expanded-mode`，头部隐藏）跳过，历史分组与整轮 `TurnProcessNodeView` 不触碰。分组头展开后，组内运行中的 Think 行/工具卡片照常按既有规则自动展开/折叠。
+
+### 修复
+
+- **standard 模式最高一层的步骤分组头没有自动展开/折叠**：0.5.36 只处理 Think 行与工具调用卡片，而 standard/compact 模式下运行中轮次折叠在每个步骤分组头之后，组内行的展开肉眼不可见。现在分组头也按「活跃（`data-shimmer` 在）→展开；关闭（`data-shimmer` 移除）→折叠」处理；`MutationObserver` 的 `attributeFilter` 增加 `data-shimmer`，`childList` 记录还会按 `record.target.closest(行/分组选择器)` 入队（覆盖装饰节点被移除的 removedNodes 场景）；分组头点击的 `focus()` 仍由既有焦点恢复兜底。
+- **「对话显示」开关不再单独占一个设置分区**：移除 `session-purge-disclosure` 的 `settings.section` 注册，把开关作为「会话清理」面板底部的第二个块（位于「重置页面 UI 布局」块之后），块标题「对话显示」，复选框与说明句保持不变；`apply()` 回到只注册 `shell.overlay` 与 `settings.section` 两项（导航 label 仍为 `会话清理`）。
+
+### 测试
+
+测试 100→102（客户端 27→29）：更新 `apply` 注册形状（2 项，无独立分区）与 locale 用例；新增「会话清理」面板树渲染用例（「对话显示」块位于「重置页面 UI 布局」块之后、原生 checkbox 默认勾选、说明句存在）；新增步骤分组头运行时用例（`autoDisclosureGroupState` 纯函数映射：有/无 `data-shimmer` → 活跃/结束；假 DOM 上活跃 shimmer→展开、shimmer 消失→折叠、`data-group-expanded-mode` 平铺跳过、手动点击分组头后不折叠、removedNodes 入队、后挂载的活跃分组及其组内运行行被评估、历史分组不动）。
+
+### 兼容
+
+- 纯客户端改动：更新已安装副本后重载页面即可，无需重启客户端；路由、宿主半与数据语义不变。
+- 新增/复核客户端内部 DOM 触点（安装版 0.3.0-rc.4，2026-12-19）：`dsh-client-ui-chat\src\client\chat\ChatGroupSeat.tsx:121–122`（头部 `button[data-process-activity][aria-expanded]`、`onClick` 先 `focus()` 再 `toggle()`）、`:129–131`（标题外层 `TextShimmer active={!data.closed}`）、`:195–198`（根 `data-step-process`、`data-group-expanded-mode={!grouped || undefined}`：平铺时存在）；`dsh-client-ui-primitives\src\client\TextShimmer.tsx:49`（`data-shimmer={active || undefined}`）与 `:53–61`（活跃时装饰子树，关闭时移除）。仍为未文档化 API，宿主改版可能让其静默失效。
+- 真机反馈：0.5.36 已在 0.3.0-rc.4 真机部署，用户在 standard 模式观察到分组头未展开而反馈；0.5.37 的分组头改动**尚未真机验证**。
+
 ## 0.5.36 — 运行中自动展开思考与工具调用、完成后自动折叠
 
 2026-12-19。纯客户端改动：更新已安装副本后重载页面即可，无需重启客户端。新增设置分区「对话显示」，默认开启。

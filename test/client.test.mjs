@@ -892,7 +892,7 @@ test('the display switch drives the runtime through the preference setter and it
   assert.equal(setAutoDisclosureEnabled(false), false)
 
   const { document, makeRow, FakeMutationObserver } = makeFakeDom()
-  const settle = async () => { for (let i = 0; i < 12; i++) await Promise.resolve() }
+  const settle = async () => { for (let i = 0; i < 240; i++) await Promise.resolve() }
   let clock = 470000
   // Starts from the module preference the checkbox just stored: off.
   const dispose = startAutoDisclosure({
@@ -1180,10 +1180,23 @@ function makeFakeDom() {
   return { document, makeRow, makeGroup, FakeElement, FakeMutationObserver }
 }
 
+/**
+ * Environment for tests about ownership/lifecycle rather than settle timing.
+ * The scheduler pauses after every automatic click for the flow's settle
+ * signal; a synchronous timer stands in for a host whose layout has already
+ * settled. Barrier timing itself is covered by the clock-driven tests below.
+ */
+function instantSettleEnv() {
+  return {
+    setTimeout: (run) => { run(); return 0 },
+    clearTimeout: () => {},
+  }
+}
+
 test('the auto-disclosure runtime expands running rows, collapses only its own and restores focus', async () => {
   const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
   const { document, makeRow, FakeElement, FakeMutationObserver } = makeFakeDom()
-  const settle = async () => { for (let i = 0; i < 10; i++) await Promise.resolve() }
+  const settle = async () => { for (let i = 0; i < 240; i++) await Promise.resolve() }
   const clock = 100000
 
   const input = new FakeElement('textarea', {}, document)
@@ -1200,7 +1213,7 @@ test('the auto-disclosure runtime expands running rows, collapses only its own a
   history.setExpanded(true)
 
   const runtime = createAutoDisclosureRuntime({
-    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => clock, defer: (run) => queueMicrotask(run),
+    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => clock, defer: (run) => queueMicrotask(run), ...instantSettleEnv(),
   })
 
   await settle()
@@ -1276,13 +1289,13 @@ test('the auto-disclosure runtime expands running rows, collapses only its own a
 test('the auto-disclosure runtime caps retries per row and never clicks on a timer', async () => {
   const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
   const { document, makeRow, FakeMutationObserver } = makeFakeDom()
-  const settle = async () => { for (let i = 0; i < 10; i++) await Promise.resolve() }
+  const settle = async () => { for (let i = 0; i < 240; i++) await Promise.resolve() }
   let clock = 50000
   const stubborn = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
   // A host handler that ignores the synthetic click: aria-expanded stays false.
   stubborn.toggle.onClick = () => { stubborn.clicks += 1 }
   const runtime = createAutoDisclosureRuntime({
-    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => clock, defer: (run) => queueMicrotask(run),
+    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => clock, defer: (run) => queueMicrotask(run), ...instantSettleEnv(),
   })
   const blip = async (state) => { stubborn.root.setAttribute('data-state', state); await settle() }
 
@@ -1310,7 +1323,7 @@ test('the auto-disclosure runtime caps retries per row and never clicks on a tim
 test('auto-disclosure counts only dispatched clicks and gives collapse its own retry budget', async () => {
   const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
   const { document, makeRow, FakeMutationObserver } = makeFakeDom()
-  const settle = async () => { for (let i = 0; i < 10; i++) await Promise.resolve() }
+  const settle = async () => { for (let i = 0; i < 240; i++) await Promise.resolve() }
   let clock = 70000
   const flaky = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
   let attempts = 0
@@ -1321,7 +1334,7 @@ test('auto-disclosure counts only dispatched clicks and gives collapse its own r
     if (attempts >= 3) flaky.setExpanded(flaky.toggle.getAttribute('aria-expanded') !== 'true')
   }
   const runtime = createAutoDisclosureRuntime({
-    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => clock, defer: (run) => queueMicrotask(run),
+    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => clock, defer: (run) => queueMicrotask(run), ...instantSettleEnv(),
   })
   await settle()
   assert.equal(flaky.clicks, 1, 'first expand attempt is ignored by the host')
@@ -1371,7 +1384,7 @@ test('the auto-disclosure runtime expands live step groups, collapses them when 
   const { plugin } = loadBundle({ hasDocument: false })
   const { createAutoDisclosureRuntime, autoDisclosureGroupState } = plugin.__internals
   const { document, makeRow, makeGroup, FakeElement, FakeMutationObserver } = makeFakeDom()
-  const settle = async () => { for (let i = 0; i < 14; i++) await Promise.resolve() }
+  const settle = async () => { for (let i = 0; i < 240; i++) await Promise.resolve() }
   const clock = 200000
 
   // Pure header mapping: an active TextShimmer (`data-shimmer`) means live, its
@@ -1397,7 +1410,7 @@ test('the auto-disclosure runtime expands live step groups, collapses them when 
   const later = makeGroup({ live: false })
 
   const runtime = createAutoDisclosureRuntime({
-    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => clock, defer: (run) => queueMicrotask(run),
+    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => clock, defer: (run) => queueMicrotask(run), ...instantSettleEnv(),
   })
 
   await settle()
@@ -1474,7 +1487,7 @@ test('the auto-disclosure runtime expands live step groups, collapses them when 
 test('auto-disclosure pre-focuses only step-group headers and still clicks when focus is missing or throws', async () => {
   const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
   const { document, makeRow, makeGroup, FakeElement, FakeMutationObserver } = makeFakeDom()
-  const settle = async () => { for (let i = 0; i < 12; i++) await Promise.resolve() }
+  const settle = async () => { for (let i = 0; i < 240; i++) await Promise.resolve() }
   const clock = 300000
   const input = new FakeElement('textarea', {}, document)
   document.body.append(input)
@@ -1511,7 +1524,7 @@ test('auto-disclosure pre-focuses only step-group headers and still clicks when 
   headerThrowing.button.focus = () => { throw new Error('focus options unsupported') }
 
   const runtime = createAutoDisclosureRuntime({
-    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => clock, defer: (run) => queueMicrotask(run),
+    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => clock, defer: (run) => queueMicrotask(run), ...instantSettleEnv(),
   })
   await settle()
 
@@ -1558,7 +1571,7 @@ test('auto-disclosure pre-focuses only step-group headers and still clicks when 
 test('auto-disclosure covers every collapsible host tool row and skips non-tool or non-collapsible status rows', async () => {
   const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
   const { document, makeRow, FakeElement, FakeMutationObserver } = makeFakeDom()
-  const settle = async () => { for (let i = 0; i < 12; i++) await Promise.resolve() }
+  const settle = async () => { for (let i = 0; i < 240; i++) await Promise.resolve() }
   const clock = 350000
   const input = new FakeElement('textarea', {}, document)
   document.body.append(input)
@@ -1585,7 +1598,7 @@ test('auto-disclosure covers every collapsible host tool row and skips non-tool 
   const teamCommand = makeRow({ 'data-team-command': '', 'data-state': 'running' })
 
   const runtime = createAutoDisclosureRuntime({
-    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => clock, defer: (run) => queueMicrotask(run),
+    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => clock, defer: (run) => queueMicrotask(run), ...instantSettleEnv(),
   })
   await settle()
   for (const { name, row } of rows) {
@@ -1626,7 +1639,7 @@ test('auto-disclosure covers every collapsible host tool row and skips non-tool 
 test('auto-disclosure defers automatic clicks during IME composition and rescans after compositionend', async () => {
   const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
   const { document, makeRow, makeGroup, FakeElement, FakeMutationObserver } = makeFakeDom()
-  const settle = async () => { for (let i = 0; i < 14; i++) await Promise.resolve() }
+  const settle = async () => { for (let i = 0; i < 240; i++) await Promise.resolve() }
   const clock = 400000
   const input = new FakeElement('textarea', {}, document)
   document.body.append(input)
@@ -1642,7 +1655,7 @@ test('auto-disclosure defers automatic clicks during IME composition and rescans
     }
   }
   const runtime = createAutoDisclosureRuntime({
-    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => clock, defer: (run) => queueMicrotask(run),
+    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => clock, defer: (run) => queueMicrotask(run), ...instantSettleEnv(),
     deferTask: (run) => { postEventTasks.push(run) },
   })
   await settle()
@@ -1719,10 +1732,10 @@ test('auto-disclosure defers automatic clicks during IME composition and rescans
 test('auto-disclosure respects manual choices made while the switch is off', async () => {
   const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
   const { document, makeRow, FakeMutationObserver } = makeFakeDom()
-  const settle = async () => { for (let i = 0; i < 12; i++) await Promise.resolve() }
+  const settle = async () => { for (let i = 0; i < 240; i++) await Promise.resolve() }
   const clock = 415000
   const runtime = createAutoDisclosureRuntime({
-    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => clock, defer: (run) => queueMicrotask(run),
+    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => clock, defer: (run) => queueMicrotask(run), ...instantSettleEnv(),
   })
   await settle()
 
@@ -1783,13 +1796,13 @@ test('auto-disclosure respects manual choices made while the switch is off', asy
 test('auto-disclosure keeps an expanded row or group open while keyboard focus is inside its content', async () => {
   const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
   const { document, makeRow, makeGroup, FakeElement, FakeMutationObserver } = makeFakeDom()
-  const settle = async () => { for (let i = 0; i < 12; i++) await Promise.resolve() }
+  const settle = async () => { for (let i = 0; i < 240; i++) await Promise.resolve() }
   const clock = 425000
   const input = new FakeElement('textarea', {}, document)
   document.body.append(input)
   document.activeElement = input
   const runtime = createAutoDisclosureRuntime({
-    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => clock, defer: (run) => queueMicrotask(run),
+    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => clock, defer: (run) => queueMicrotask(run), ...instantSettleEnv(),
   })
   await settle()
   const row = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
@@ -1833,10 +1846,10 @@ test('auto-disclosure keeps an expanded row or group open while keyboard focus i
 test('auto-disclosure counts only real disclosure activations as manual takeover', async () => {
   const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
   const { document, makeRow, FakeElement, FakeMutationObserver } = makeFakeDom()
-  const settle = async () => { for (let i = 0; i < 12; i++) await Promise.resolve() }
+  const settle = async () => { for (let i = 0; i < 240; i++) await Promise.resolve() }
   const clock = 435000
   const runtime = createAutoDisclosureRuntime({
-    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => clock, defer: (run) => queueMicrotask(run),
+    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => clock, defer: (run) => queueMicrotask(run), ...instantSettleEnv(),
   })
   await settle()
 
@@ -1919,10 +1932,10 @@ test('auto-disclosure counts only real disclosure activations as manual takeover
 test('auto-disclosure releases tracked rows on removal-only mutations, including whole detached wrappers', async () => {
   const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
   const { document, makeRow, FakeElement, FakeMutationObserver } = makeFakeDom()
-  const settle = async () => { for (let i = 0; i < 10; i++) await Promise.resolve() }
+  const settle = async () => { for (let i = 0; i < 240; i++) await Promise.resolve() }
   const clock = 450000
   const runtime = createAutoDisclosureRuntime({
-    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => clock, defer: (run) => queueMicrotask(run),
+    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => clock, defer: (run) => queueMicrotask(run), ...instantSettleEnv(),
   })
   await settle()
   assert.equal(runtime.trackedCount, 0)
@@ -1977,7 +1990,7 @@ test('auto-disclosure releases tracked rows on removal-only mutations, including
 test('auto-disclosure waits for a newly mounted conversation view to settle its restored scroll', async () => {
   const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
   const { document, makeRow, FakeElement, FakeMutationObserver } = makeFakeDom()
-  const settle = async () => { for (let i = 0; i < 12; i++) await Promise.resolve() }
+  const settle = async () => { for (let i = 0; i < 240; i++) await Promise.resolve() }
   const clock = 500000
   const timers = new Map()
   const delays = []
@@ -2014,31 +2027,54 @@ test('auto-disclosure waits for a newly mounted conversation view to settle its 
   assert.equal(running.clicks, 0, 'an unrelated scrollend leaves the hold in place')
   assert.equal(timers.size, 1)
 
-  const fallback = [...timers.values()][0].run
+  const [[mountTimerId, mountTimer]] = [...timers.entries()]
+  const fallback = mountTimer.run
   scroller.dispatchEvent('scrollend')
   await settle()
   assert.equal(running.clicks, 1, 'the row expands once the restored scroll has settled')
   assert.equal(running.toggle.getAttribute('aria-expanded'), 'true')
-  assert.equal(timers.size, 0, 'the fallback timer is cleared when scrollend arrives first')
-  assert.equal(scroller.listeners.get('scrollend')?.size, 0, 'the settle listener is removed')
+  assert.equal(timers.has(mountTimerId), false, 'the mount fallback timer is cleared when scrollend arrives first')
+  assert.equal(timers.size, 1, 'the expand click immediately arms its own post-click barrier')
+  assert.equal([...timers.values()][0].ms, 120)
+  assert.equal(scroller.listeners.get('scrollend')?.size, 1, 'the click barrier observes the same flow scrollport')
   fallback()
   await settle()
-  assert.equal(running.clicks, 1, 'a stale fallback callback cannot click again')
+  assert.equal(running.clicks, 1, 'a stale mount fallback callback cannot click again')
+  assert.equal(timers.size, 1, 'the stale callback leaves the post-click barrier intact')
 
-  // Rows streaming into the now-settled view are handled without any hold.
+  // A row streaming in after the expand click is not lost, but waits for that
+  // click's barrier instead of expanding immediately on top of the host commit.
   const later = makeRow({ 'data-variant': 'think', 'data-state': 'running' }, { parent: column })
   await settle()
-  assert.equal(later.clicks, 1, 'a later row is expanded in the ordinary microtask pass')
-  assert.equal(delays.length, 1)
+  assert.equal(later.clicks, 0, 'the new row waits for the expand click cooling window')
+  assert.equal(later.toggle.getAttribute('aria-expanded'), 'false')
+  assert.equal(timers.size, 1, 'the new row reuses the running click barrier')
+  scroller.dispatchEvent('scrollend')
+  await settle()
+  assert.equal(later.clicks, 1, 'the later row expands once the click barrier releases')
+  assert.equal(timers.size, 1, 'the later expand starts its own post-click barrier')
+  const laterTimerId = [...timers.keys()][0]
+  scroller.dispatchEvent('scrollend')
+  await settle()
+  assert.equal(timers.size, 0, 'releasing the later click barrier clears its timer')
+  assert.equal(scroller.listeners.get('scrollend')?.size, 0)
+  assert.equal(timers.has(laterTimerId), false)
 
   // A step-group body repeats data-chat-flow on its inner content container;
-  // that subtree is not a new view and must neither hold nor clear the queue.
+  // that subtree is not a new view and must never start a mount hold. Only the
+  // nested row's own post-click cooling timer may be added.
+  const delaysBeforeNested = delays.length
   const body = new FakeElement('div', { 'data-chat-flow': '', 'data-step-process-content': '' }, document)
   running.root.append(body)
   const nested = makeRow({ 'data-tool': 'cua', 'data-state': 'running' }, { parent: body })
   await settle()
-  assert.equal(nested.clicks, 1, 'rows inside freshly rendered group content expand immediately')
-  assert.equal(delays.length, 1, 'group content never starts a settle hold')
+  assert.equal(nested.clicks, 1, 'rows inside freshly rendered group content expand without a mount hold')
+  assert.equal(delays.length, delaysBeforeNested + 1, 'group content adds one click timer, never a second mount timer')
+  assert.equal(timers.size, 1)
+  scroller.dispatchEvent('scrollend')
+  await settle()
+  assert.equal(timers.size, 0)
+  assert.equal(scroller.listeners.get('scrollend')?.size, 0)
 
   // A view that did not scroll has no scrollend; its fallback releases the
   // pending rows after the short settle delay instead of dropping them.
@@ -2049,12 +2085,19 @@ test('auto-disclosure waits for a newly mounted conversation view to settle its 
   document.body.append(quietScroller)
   await settle()
   assert.equal(quietRow.clicks, 0, 'the quiet view is held like any other mount')
-  assert.deepEqual(delays, [120, 120])
+  assert.equal(delays.length, delaysBeforeNested + 2)
   assert.equal(timers.size, 1)
+  const quietMountTimerId = [...timers.keys()][0]
   ;[...timers.values()][0].run()
   await settle()
   assert.equal(quietRow.clicks, 1, 'the fallback timer releases the quiet view')
   assert.equal(quietRow.toggle.getAttribute('aria-expanded'), 'true')
+  assert.equal(timers.has(quietMountTimerId), false)
+  assert.equal(timers.size, 1, 'the quiet view click starts its own fallback cooling window')
+  assert.equal([...timers.values()][0].ms, 120)
+  assert.equal(quietScroller.listeners.get('scrollend')?.size, 1)
+  ;[...timers.values()][0].run()
+  await settle()
   assert.equal(timers.size, 0)
   assert.equal(quietScroller.listeners.get('scrollend')?.size, 0)
   runtime.dispose()
@@ -2063,7 +2106,7 @@ test('auto-disclosure waits for a newly mounted conversation view to settle its 
 test('auto-disclosure holds an already mounted view at startup and cancels held work on stop or dispose', async () => {
   const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
   const { document, makeRow, FakeElement, FakeMutationObserver } = makeFakeDom()
-  const settle = async () => { for (let i = 0; i < 12; i++) await Promise.resolve() }
+  const settle = async () => { for (let i = 0; i < 240; i++) await Promise.resolve() }
   const clock = 510000
   const timers = new Map()
   let nextTimer = 1
@@ -2103,7 +2146,12 @@ test('auto-disclosure holds an already mounted view at startup and cancels held 
   await settle()
   assert.equal(running.clicks, 1)
   assert.equal(running.toggle.getAttribute('aria-expanded'), 'true')
+  assert.equal(timers.size, 1, 'the startup expand starts its own post-click settle barrier')
+  assert.equal(scroller.listeners.get('scrollend')?.size, 1)
+  scroller.dispatchEvent('scrollend')
+  await settle()
   assert.equal(timers.size, 0)
+  assert.equal(scroller.listeners.get('scrollend')?.size, 0)
 
   // Disposal also cancels a held mount: neither a late scrollend nor the
   // saved fallback callback may click after the runtime is gone.
@@ -2128,7 +2176,7 @@ test('auto-disclosure holds an already mounted view at startup and cancels held 
 test('auto-disclosure holds rows arriving during a mount wait and retargets when another view mounts', async () => {
   const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
   const { document, makeRow, FakeElement, FakeMutationObserver } = makeFakeDom()
-  const settle = async () => { for (let i = 0; i < 12; i++) await Promise.resolve() }
+  const settle = async () => { for (let i = 0; i < 240; i++) await Promise.resolve() }
   const timers = new Map()
   let nextTimer = 1
   const runtime = createAutoDisclosureRuntime({
@@ -2179,20 +2227,30 @@ test('auto-disclosure holds rows arriving during a mount wait and retargets when
   assert.equal(streaming.clicks, 0, 'unmounted rows are skipped')
   assert.equal(second.clicks, 1, 'the latest view expands once its own scroll settles')
   assert.equal(second.toggle.getAttribute('aria-expanded'), 'true')
+  assert.equal(timers.size, 1, 'the expand click starts its own cooling barrier')
+  assert.equal(secondScroller.listeners.get('scrollend')?.size, 1)
+  secondScroller.dispatchEvent('scrollend')
+  await settle()
   assert.equal(timers.size, 0)
   assert.equal(secondScroller.listeners.get('scrollend')?.size, 0)
 
   const later = makeRow({ 'data-variant': 'think', 'data-state': 'running' }, { parent: secondColumn })
   await settle()
   assert.equal(later.clicks, 1)
-  assert.equal(timers.size, 0, 'the settled view needs no fallback for later rows')
+  assert.equal(timers.size, 1, 'a settled view starts no mount hold; only the later click cooling timer remains')
+  assert.equal([...timers.values()][0].ms, 120)
+  assert.equal(later.toggle.getAttribute('aria-expanded'), 'true')
+  secondScroller.dispatchEvent('scrollend')
+  await settle()
+  assert.equal(timers.size, 0)
+  assert.equal(secondScroller.listeners.get('scrollend')?.size, 0)
   runtime.dispose()
 })
 
 test('auto-disclosure falls back to the timeout when a flow has no conversation scrollport', async () => {
   const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
   const { document, makeRow, FakeElement, FakeMutationObserver } = makeFakeDom()
-  const settle = async () => { for (let i = 0; i < 12; i++) await Promise.resolve() }
+  const settle = async () => { for (let i = 0; i < 240; i++) await Promise.resolve() }
   const timers = new Map()
   let nextTimer = 1
   const runtime = createAutoDisclosureRuntime({
@@ -2212,10 +2270,16 @@ test('auto-disclosure falls back to the timeout when a flow has no conversation 
   assert.equal(running.clicks, 0)
   assert.equal(timers.size, 1)
   assert.equal(wrapper.listeners.get('scrollend')?.size ?? 0, 0, 'a non-scrollport parent is never listened to')
-  ;[...timers.values()][0].run()
+  const [[mountTimerId, mountTimer]] = [...timers.entries()]
+  mountTimer.run()
   await settle()
   assert.equal(running.clicks, 1, 'the timeout alone releases a view without an owning scrollport')
   assert.equal(running.toggle.getAttribute('aria-expanded'), 'true')
+  assert.equal(timers.has(mountTimerId), false, 'the mount fallback is consumed')
+  assert.equal(timers.size, 1, 'the click starts its own one-shot fallback without a scrollport')
+  assert.equal([...timers.values()][0].ms, 120)
+  ;[...timers.values()][0].run()
+  await settle()
   assert.equal(timers.size, 0)
   runtime.dispose()
 })
@@ -2223,7 +2287,7 @@ test('auto-disclosure falls back to the timeout when a flow has no conversation 
 test('auto-disclosure holds the first rows that open an already mounted loading view', async () => {
   const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
   const { document, makeRow, FakeElement, FakeMutationObserver } = makeFakeDom()
-  const settle = async () => { for (let i = 0; i < 12; i++) await Promise.resolve() }
+  const settle = async () => { for (let i = 0; i < 240; i++) await Promise.resolve() }
   const timers = new Map()
   let nextTimer = 1
   const runtime = createAutoDisclosureRuntime({
@@ -2260,13 +2324,24 @@ test('auto-disclosure holds the first rows that open an already mounted loading 
   await settle()
   assert.equal(running.clicks, 1)
   assert.equal(running.toggle.getAttribute('aria-expanded'), 'true')
+  assert.equal(timers.size, 1, 'the first opened row starts its own post-click barrier')
+  assert.equal(scroller.listeners.get('scrollend')?.size, 1)
+  scroller.dispatchEvent('scrollend')
+  await settle()
   assert.equal(timers.size, 0)
+  assert.equal(scroller.listeners.get('scrollend')?.size, 0)
 
   // Once content has been seen, later rows in this now-settled view are
-  // immediate and must not start another hold.
+  // immediate and must not start another mount hold: the click happens in the
+  // ordinary microtask pass, and only its own post-click timer is added.
   const later = makeRow({ 'data-tool': 'cua', 'data-state': 'running' }, { parent: column })
   await settle()
   assert.equal(later.clicks, 1)
+  assert.equal(later.toggle.getAttribute('aria-expanded'), 'true')
+  assert.equal(timers.size, 1, 'no mount hold was armed for a later row in a ready view')
+  assert.equal([...timers.values()][0].ms, 120)
+  scroller.dispatchEvent('scrollend')
+  await settle()
   assert.equal(timers.size, 0)
   runtime.dispose()
 })
@@ -2274,7 +2349,7 @@ test('auto-disclosure holds the first rows that open an already mounted loading 
 test('auto-disclosure restarts the fallback wait when the first rows arrive inside an empty view\'s initial hold', async () => {
   const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
   const { document, makeRow, FakeElement, FakeMutationObserver } = makeFakeDom()
-  const settle = async () => { for (let i = 0; i < 12; i++) await Promise.resolve() }
+  const settle = async () => { for (let i = 0; i < 240; i++) await Promise.resolve() }
   const timers = new Map()
   let nextTimer = 1
   const runtime = createAutoDisclosureRuntime({
@@ -2317,7 +2392,7 @@ test('auto-disclosure restarts the fallback wait when the first rows arrive insi
   assert.equal(running.toggle.getAttribute('aria-expanded'), 'false')
   assert.equal(timers.size, 1, 'only the refreshed fallback remains scheduled')
   assert.equal(timers.has(emptyTimerId), false, 'starting the new hold cancels the old timer')
-  const refreshed = [...timers.values()][0]
+  const [[refreshedTimerId, refreshed]] = [...timers.entries()]
   assert.notEqual(refreshed, emptyTimer)
   assert.equal(refreshed.ms, 120)
   assert.equal(scroller.listeners.get('scrollend')?.size, 1, 'the refreshed hold has one scroller listener')
@@ -2336,18 +2411,35 @@ test('auto-disclosure restarts the fallback wait when the first rows arrive insi
 
   refreshed.run()
   await settle()
-  assert.equal(running.clicks, 1)
-  assert.equal(streaming.clicks, 1)
+  assert.equal(running.clicks, 1, 'the refreshed hold releases the first running row')
+  assert.equal(streaming.clicks, 0, 'the second running row waits behind the first expand cooling window')
   assert.equal(running.toggle.getAttribute('aria-expanded'), 'true')
+  assert.equal(streaming.toggle.getAttribute('aria-expanded'), 'false')
+  assert.equal(timers.size, 1, 'all waiters share one per-flow barrier, never one timer per row')
+  const [[runningClickId, runningClick]] = [...timers.entries()]
+  assert.notEqual(runningClickId, refreshedTimerId)
+  assert.equal(timers.has(refreshedTimerId), false, 'the refreshed mount timer was consumed')
+  assert.equal(runningClick.ms, 120)
+  assert.equal(scroller.listeners.get('scrollend')?.size, 1)
+  runningClick.run()
+  await settle()
+  assert.equal(streaming.clicks, 1, 'the next running row expands only after the first click barrier releases')
   assert.equal(streaming.toggle.getAttribute('aria-expanded'), 'true')
+  assert.equal(timers.size, 1, 'the second expand starts its own cooling barrier')
+  const [[streamingClickId, streamingClick]] = [...timers.entries()]
+  assert.notEqual(streamingClickId, runningClickId)
+  assert.equal(streamingClick.ms, 120)
+  streamingClick.run()
+  await settle()
   assert.equal(timers.size, 0)
+  assert.equal(scroller.listeners.get('scrollend')?.size, 0)
   runtime.dispose()
 })
 
 test('auto-disclosure waits for the scrollport to settle after collapsing a row before expanding the next running row', async () => {
   const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
   const { document, makeRow, FakeElement, FakeMutationObserver } = makeFakeDom()
-  const settle = async () => { for (let i = 0; i < 16; i++) await Promise.resolve() }
+  const settle = async () => { for (let i = 0; i < 240; i++) await Promise.resolve() }
   const timers = new Map()
   let nextTimer = 1
   const runtime = createAutoDisclosureRuntime({
@@ -2370,29 +2462,50 @@ test('auto-disclosure waits for the scrollport to settle after collapsing a row 
   await settle()
   assert.equal(think.clicks, 0, 'the first rows still wait for the initial view hold')
   assert.equal(timers.size, 1)
-  ;[...timers.values()][0].run()
+  const [[mountTimerId, mountTimer]] = [...timers.entries()]
+  mountTimer.run()
   await settle()
   assert.equal(think.clicks, 1)
   assert.equal(think.toggle.getAttribute('aria-expanded'), 'true')
-  assert.equal(timers.size, 0)
+  assert.equal(timers.size, 1, 'the initial expand immediately starts its post-click barrier')
+  assert.equal(timers.has(mountTimerId), false, 'the mount timer is consumed')
+  assert.equal(scroller.listeners.get('scrollend')?.size, 1)
+  const firstBarrierId = [...timers.keys()][0]
+  assert.notEqual(firstBarrierId, mountTimerId)
 
-  // The real host commits a React disclosure update just after click()
-  // returns. Keep aria-expanded=true synchronously, then close on a microtask.
+  // The real host commits a React disclosure update asynchronously after
+  // click() returns. A settled row does not collapse while its expand click is
+  // still cooling; releasing that barrier clicks collapse once, keeping
+  // aria-expanded=true until the deferred commit below lands.
+  let releaseCommit = null
+  const commitGate = new Promise((resolve) => { releaseCommit = resolve })
   think.toggle.onClick = () => {
     think.clicks += 1
-    Promise.resolve().then(() => think.setExpanded(false))
+    commitGate.then(() => think.setExpanded(false))
   }
   think.root.setAttribute('data-state', 'ok')
   await settle()
+  assert.equal(think.clicks, 1, 'a row settling during its expand cooling window is not collapsed early')
+  assert.equal(think.toggle.getAttribute('aria-expanded'), 'true')
+  scroller.dispatchEvent('scrollend')
+  await settle()
   assert.equal(think.clicks, 2, 'the plugin clicks its settled Think row once to collapse it')
-  assert.equal(think.toggle.getAttribute('aria-expanded'), 'false')
-  assert.equal(timers.size, 1, 'observing the deferred collapse starts a settle hold')
+  assert.equal(think.toggle.getAttribute('aria-expanded'), 'true', 'the host has not committed the close yet')
+  assert.equal(timers.size, 1, 'the collapse click starts its settle barrier immediately')
   assert.equal([...timers.values()][0].ms, 120)
   assert.equal(scroller.listeners.get('scrollend')?.size, 1)
+  const [[collapseBarrierId, collapseBarrier]] = [...timers.entries()]
+  assert.notEqual(collapseBarrierId, firstBarrierId)
+  releaseCommit()
+  await settle()
+  assert.equal(think.toggle.getAttribute('aria-expanded'), 'false', 'the asynchronous aria-expanded=false commit lands')
+  assert.equal(timers.size, 1, 'the deferred commit joins the already active barrier')
+  assert.equal(timers.has(collapseBarrierId), true)
+  assert.equal([...timers.values()][0], collapseBarrier, 'the commit neither restarts nor adds a timer')
 
-  // The next live step arrives while the host is still settling that close.
-  // It and another append stay collapsed instead of racing a second click;
-  // appending them does not replace the original fallback timer.
+  // The next live steps arrive while the host is still settling that close.
+  // They stay collapsed instead of racing another click; appending them does
+  // not replace the original fallback timer.
   const next = makeRow({ 'data-tool': 'pwsh', 'data-state': 'running' }, { parent: column })
   const later = makeRow({ 'data-tool': 'cua', 'data-state': 'running' }, { parent: column })
   await settle()
@@ -2400,11 +2513,13 @@ test('auto-disclosure waits for the scrollport to settle after collapsing a row 
   assert.equal(later.clicks, 0)
   assert.equal(next.toggle.getAttribute('aria-expanded'), 'false')
   assert.equal(timers.size, 1, 'streaming rows reuse the post-collapse hold')
-  const postCollapseTimer = [...timers.values()][0]
+  assert.equal([...timers.values()][0], collapseBarrier)
 
-  // Only this flow's real scrollend releases the hold, expanding each waiting
-  // row once. The cleared fallback callback is inert if invoked late.
-  const stale = postCollapseTimer.run
+  // Only this flow's real scrollend releases the collapse barrier. The next
+  // running row then expands, but the batch stops there: the row behind it
+  // must wait for that expand click's own cooling barrier too. The cleared
+  // collapse fallback is inert if invoked late.
+  const stale = collapseBarrier.run
   const wrongTarget = new FakeElement('div', {}, document)
   for (const listener of [...(scroller.listeners.get('scrollend') ?? [])]) {
     listener({ type: 'scrollend', target: wrongTarget })
@@ -2414,15 +2529,32 @@ test('auto-disclosure waits for the scrollport to settle after collapsing a row 
   scroller.dispatchEvent('scrollend')
   await settle()
   assert.equal(next.clicks, 1)
-  assert.equal(later.clicks, 1)
+  assert.equal(later.clicks, 0, 'the next running row waits behind the expand cooling it shares the batch with')
   assert.equal(next.toggle.getAttribute('aria-expanded'), 'true')
-  assert.equal(later.toggle.getAttribute('aria-expanded'), 'true')
-  assert.equal(timers.size, 0, 'scrollend clears the fallback timer')
-  assert.equal(scroller.listeners.get('scrollend')?.size, 0, 'scrollend releases the one-shot listener')
+  assert.equal(later.toggle.getAttribute('aria-expanded'), 'false')
+  assert.equal(timers.size, 1, 'the next expand starts its own per-flow barrier')
+  assert.equal(scroller.listeners.get('scrollend')?.size, 1)
+  assert.equal(timers.has(collapseBarrierId), false, 'scrollend clears the collapse fallback timer')
+  const [[nextBarrierId, nextBarrier]] = [...timers.entries()]
+  assert.notEqual(nextBarrierId, collapseBarrierId)
   stale()
   await settle()
   assert.equal(next.clicks, 1)
-  assert.equal(later.clicks, 1)
+  assert.equal(later.clicks, 0, 'a stale collapse callback cannot release the newer expand barrier')
+  assert.equal(timers.has(nextBarrierId), true)
+  scroller.dispatchEvent('scrollend')
+  await settle()
+  assert.equal(next.clicks, 1)
+  assert.equal(later.clicks, 1, 'the later row expands after the next row has settled')
+  assert.equal(later.toggle.getAttribute('aria-expanded'), 'true')
+  assert.equal(timers.size, 1, 'the later expand also starts its own cooling barrier')
+  const laterBarrierId = [...timers.keys()][0]
+  assert.notEqual(laterBarrierId, nextBarrierId)
+  assert.equal(timers.has(nextBarrierId), false)
+  scroller.dispatchEvent('scrollend')
+  await settle()
+  assert.equal(timers.size, 0)
+  assert.equal(scroller.listeners.get('scrollend')?.size, 0)
 
   // A second collapse that commits synchronously can happen during a flush
   // that already queued another running row. That row must be re-queued, not
@@ -2439,8 +2571,362 @@ test('auto-disclosure waits for the scrollport to settle after collapsing a row 
   await settle()
   assert.equal(third.clicks, 1, 'the re-queued row expands once after its scroller settles')
   assert.equal(third.toggle.getAttribute('aria-expanded'), 'true')
+  assert.equal(timers.size, 1, 'the re-queued expand starts its own cooling barrier')
+  assert.equal(scroller.listeners.get('scrollend')?.size, 1)
+  scroller.dispatchEvent('scrollend')
+  await settle()
   assert.equal(timers.size, 0)
+  assert.equal(scroller.listeners.get('scrollend')?.size, 0)
   runtime.dispose()
+})
+
+test('auto-disclosure serializes expand clicks: same-batch and newly arriving running rows wait for the scroller to settle', async () => {
+  const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
+  const { document, makeRow, FakeElement, FakeMutationObserver } = makeFakeDom()
+  const settle = async () => { for (let i = 0; i < 240; i++) await Promise.resolve() }
+  const timers = new Map()
+  const delays = []
+  let nextTimer = 1
+  const runtime = createAutoDisclosureRuntime({
+    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => 610000,
+    defer: (run) => queueMicrotask(run),
+    setTimeout: (run, ms) => { const id = nextTimer++; timers.set(id, { run, ms }); delays.push(ms); return id },
+    clearTimeout: (id) => { timers.delete(id) },
+  })
+  await settle()
+
+  const scroller = new FakeElement('div', { 'data-conversation-scroll': '' }, document)
+  const view = new FakeElement('div', {}, document)
+  const column = new FakeElement('div', { 'data-chat-flow': '' }, document)
+  view.append(column)
+  scroller.append(view)
+  // Two running rows arrive in the same mount batch, both collapsed.
+  const first = makeRow({ 'data-variant': 'think', 'data-state': 'running' }, { parent: column })
+  const second = makeRow({ 'data-tool': 'pwsh', 'data-state': 'running' }, { parent: column })
+  document.body.append(scroller)
+  await settle()
+  assert.equal(first.clicks, 0)
+  assert.equal(second.clicks, 0)
+  assert.equal(timers.size, 1)
+  assert.deepEqual(delays, [120], 'one mount barrier for both rows')
+  const [[mountTimerId, mountTimer]] = [...timers.entries()]
+
+  // The mount hold ends. The first row expands, and that expand click alone
+  // must stop the batch: the old runtime clicked the second row immediately.
+  scroller.dispatchEvent('scrollend')
+  await settle()
+  assert.equal(first.clicks, 1)
+  assert.equal(first.toggle.getAttribute('aria-expanded'), 'true')
+  assert.equal(second.clicks, 0, 'the second running row is not clicked in the same pass as the first expand')
+  assert.equal(second.toggle.getAttribute('aria-expanded'), 'false')
+  assert.equal(timers.size, 1, 'the first expand immediately arms the flow post-click barrier')
+  assert.equal(timers.has(mountTimerId), false)
+  assert.deepEqual(delays, [120, 120])
+  const [[expandTimerId, expandTimer]] = [...timers.entries()]
+  assert.notEqual(expandTimerId, mountTimerId)
+  assert.equal(expandTimer.ms, 120)
+  assert.equal(scroller.listeners.get('scrollend')?.size, 1, 'the one barrier listens to the owning scrollport')
+
+  // A third running row arrives while the first expand is still cooling. It
+  // must wait too, and it neither resets the started timer nor adds another.
+  const third = makeRow({ 'data-tool': 'cua', 'data-state': 'running' }, { parent: column })
+  await settle()
+  assert.equal(second.clicks, 0)
+  assert.equal(third.clicks, 0, 'a newly arriving running row waits for the active expand barrier')
+  assert.equal(timers.size, 1)
+  assert.equal(timers.has(expandTimerId), true, 'the started fallback deadline is not reset')
+  assert.equal([...timers.values()][0], expandTimer)
+  assert.deepEqual(delays, [120, 120])
+
+  // A scrollend from any other target cannot release the flow's barrier.
+  const wrongTarget = new FakeElement('div', {}, document)
+  for (const listener of [...(scroller.listeners.get('scrollend') ?? [])]) {
+    listener({ type: 'scrollend', target: wrongTarget })
+  }
+  await settle()
+  assert.equal(second.clicks, 0)
+  assert.equal(third.clicks, 0)
+  assert.equal(timers.has(expandTimerId), true)
+
+  // Let the one-shot 120 ms fallback expire instead of a scrollend. It releases
+  // exactly one further click: the second row expands and arms its own barrier,
+  // while the third row keeps waiting for that new barrier.
+  expandTimer.run()
+  await settle()
+  assert.equal(first.clicks, 1)
+  assert.equal(second.clicks, 1, 'the fallback releases the waiting second row')
+  assert.equal(second.toggle.getAttribute('aria-expanded'), 'true')
+  assert.equal(third.clicks, 0, 'the fallback does not release two clicks at once')
+  assert.equal(third.toggle.getAttribute('aria-expanded'), 'false')
+  assert.equal(timers.size, 1)
+  assert.equal(timers.has(expandTimerId), false)
+  const [[secondBarrierId, secondBarrier]] = [...timers.entries()]
+  assert.notEqual(secondBarrierId, expandTimerId)
+  assert.equal(secondBarrier.ms, 120)
+  assert.deepEqual(delays, [120, 120, 120])
+
+  // Only the owning scroller's scrollend releases the second expand barrier.
+  // Stale callbacks from the mount and first-expand barriers stay inert.
+  scroller.dispatchEvent('scrollend')
+  await settle()
+  assert.equal(second.clicks, 1)
+  assert.equal(third.clicks, 1, 'the third row expands after the second row click has settled')
+  assert.equal(third.toggle.getAttribute('aria-expanded'), 'true')
+  assert.equal(timers.size, 1, 'the third expand also arms its own cooling barrier')
+  const thirdBarrierId = [...timers.keys()][0]
+  assert.notEqual(thirdBarrierId, secondBarrierId)
+  assert.deepEqual(delays, [120, 120, 120, 120])
+  mountTimer.run()
+  expandTimer.run()
+  secondBarrier.run()
+  await settle()
+  assert.equal(second.clicks, 1)
+  assert.equal(third.clicks, 1, 'stale mount and expand fallbacks cannot release the current barrier')
+  assert.equal(timers.has(thirdBarrierId), true)
+  for (const listener of [...(scroller.listeners.get('scrollend') ?? [])]) {
+    listener({ type: 'scrollend', target: wrongTarget })
+  }
+  await settle()
+  assert.equal(timers.has(thirdBarrierId), true, 'an unrelated scrollend leaves the third barrier in place')
+  scroller.dispatchEvent('scrollend')
+  await settle()
+  assert.equal(timers.size, 0)
+  assert.equal(scroller.listeners.get('scrollend')?.size, 0)
+  runtime.dispose()
+})
+
+test('auto-disclosure gives a late asynchronous collapse commit its own cooling window without restarting an active barrier', async () => {
+  const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
+  const { document, makeRow, FakeElement, FakeMutationObserver } = makeFakeDom()
+  const settle = async () => { for (let i = 0; i < 240; i++) await Promise.resolve() }
+  const timers = new Map()
+  const delays = []
+  let nextTimer = 1
+  const runtime = createAutoDisclosureRuntime({
+    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => 620000,
+    defer: (run) => queueMicrotask(run),
+    setTimeout: (run, ms) => { const id = nextTimer++; timers.set(id, { run, ms }); delays.push(ms); return id },
+    clearTimeout: (id) => { timers.delete(id) },
+  })
+  await settle()
+
+  const scroller = new FakeElement('div', { 'data-conversation-scroll': '' }, document)
+  const column = new FakeElement('div', { 'data-chat-flow': '' }, document)
+  const closing = makeRow({ 'data-variant': 'think', 'data-state': 'running' }, { parent: column })
+  scroller.append(column)
+  document.body.append(scroller)
+  await settle()
+  assert.equal(timers.size, 1)
+  scroller.dispatchEvent('scrollend')
+  await settle()
+  assert.equal(closing.clicks, 1)
+  assert.equal(timers.size, 1, 'the expand click barrier covers the row until it has settled')
+  assert.equal(delays.length, 2)
+  scroller.dispatchEvent('scrollend')
+  await settle()
+  assert.equal(timers.size, 0)
+  assert.equal(delays.length, 2)
+
+  // The host will commit the collapse late, after the click's own barrier has
+  // already released (its fallback is NOT allowed to wait for aria forever).
+  let releaseCommit = null
+  const commitGate = new Promise((resolve) => { releaseCommit = resolve })
+  closing.toggle.onClick = () => {
+    closing.clicks += 1
+    commitGate.then(() => closing.setExpanded(false))
+  }
+  closing.root.setAttribute('data-state', 'ok')
+  await settle()
+  assert.equal(closing.clicks, 2, 'the settled owned row is clicked closed')
+  assert.equal(closing.toggle.getAttribute('aria-expanded'), 'true', 'the host has not committed the close yet')
+  assert.equal(timers.size, 1, 'the collapse click sets one barrier immediately')
+  assert.equal(delays.length, 3)
+  // Let the click barrier release while the host has still not committed.
+  const collapseClickTimer = [...timers.values()][0]
+  collapseClickTimer.run()
+  await settle()
+  assert.equal(timers.size, 0, 'the click fallback does not wait forever for a slow host commit')
+  assert.equal(closing.clicks, 2, 'an uncommitted close is not retried inside the one-second throttle')
+  assert.equal(closing.toggle.getAttribute('aria-expanded'), 'true')
+
+  // Now the asynchronous aria-expanded=false commit lands after the click
+  // barrier released. It starts a fresh cooling window from the commit itself,
+  // so the queued running row cannot be clicked on top of the host handoff.
+  releaseCommit()
+  await settle()
+  assert.equal(closing.toggle.getAttribute('aria-expanded'), 'false')
+  assert.equal(timers.size, 1, 'the late commit starts a fresh settle barrier')
+  assert.equal(delays.length, 4)
+  const [[commitBarrierId, commitBarrier]] = [...timers.entries()]
+  assert.equal(commitBarrier.ms, 120)
+  const next = makeRow({ 'data-tool': 'cua', 'data-state': 'running' }, { parent: column })
+  await settle()
+  assert.equal(next.clicks, 0, 'the next running row waits for the late commit to cool down')
+  assert.equal(timers.size, 1, 'the new row reuses the commit barrier without resetting its deadline')
+  assert.equal(delays.length, 4)
+  assert.equal(timers.has(commitBarrierId), true)
+  assert.equal(scroller.listeners.get('scrollend')?.size, 1)
+  scroller.dispatchEvent('scrollend')
+  await settle()
+  assert.equal(timers.has(commitBarrierId), false)
+  assert.equal(next.clicks, 1, 'after the late commit settles the queued row expands once')
+  assert.equal(next.toggle.getAttribute('aria-expanded'), 'true')
+  assert.equal(timers.size, 1, 'that expand starts its own cooling barrier')
+  assert.equal(delays.length, 5)
+  scroller.dispatchEvent('scrollend')
+  await settle()
+  assert.equal(timers.size, 0)
+  assert.equal(scroller.listeners.get('scrollend')?.size, 0)
+  runtime.dispose()
+})
+
+test('auto-disclosure keeps the global click gate closed until every overlapping flow click barrier has released', async () => {
+  const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
+
+  const runScenario = async (firstToRelease) => {
+    const { document, makeRow, FakeElement, FakeMutationObserver } = makeFakeDom()
+    const settle = async () => { for (let i = 0; i < 240; i++) await Promise.resolve() }
+    const timers = new Map()
+    let nextTimer = 1
+    const runtime = createAutoDisclosureRuntime({
+      document, MutationObserver: FakeMutationObserver, enabled: true, now: () => 630000,
+      defer: (run) => queueMicrotask(run),
+      setTimeout: (run, ms) => { const id = nextTimer++; timers.set(id, { run, ms }); return id },
+      clearTimeout: (id) => { timers.delete(id) },
+    })
+    try {
+      await settle()
+      const makeFlow = (key) => {
+        const scroller = new FakeElement('div', { 'data-conversation-scroll': '' }, document)
+        const view = new FakeElement('div', {}, document)
+        const column = new FakeElement('div', { 'data-chat-flow': key }, document)
+        view.append(column)
+        scroller.append(view)
+        return { scroller, column }
+      }
+
+      // Flow A: a plugin-opened row settles and is clicked closed, but the
+      // host's aria-expanded=false commit is delayed past the click barrier.
+      const flowA = makeFlow('flow-a')
+      const late = makeRow({ 'data-variant': 'think', 'data-state': 'running' }, { parent: flowA.column })
+      document.body.append(flowA.scroller)
+      await settle()
+      assert.equal(timers.size, 1, `${firstToRelease}: flow A mount barrier`)
+      flowA.scroller.dispatchEvent('scrollend')
+      await settle()
+      assert.equal(late.clicks, 1, `${firstToRelease}: flow A row expands after its mount settles`)
+      assert.equal(timers.size, 1, 'the expand click arms flow A post-click barrier')
+      flowA.scroller.dispatchEvent('scrollend')
+      await settle()
+      assert.equal(timers.size, 0)
+
+      let releaseCommit = null
+      const commitGate = new Promise((resolve) => { releaseCommit = resolve })
+      late.toggle.onClick = () => {
+        late.clicks += 1
+        commitGate.then(() => late.setExpanded(false))
+      }
+      late.root.setAttribute('data-state', 'ok')
+      await settle()
+      assert.equal(late.clicks, 2, `${firstToRelease}: flow A row clicked closed once`)
+      assert.equal(late.toggle.getAttribute('aria-expanded'), 'true', 'flow A close not committed yet')
+      assert.equal(timers.size, 1, 'flow A collapse click barrier is active')
+      ;[...timers.values()][0].run()
+      await settle()
+      assert.equal(timers.size, 0, 'flow A click barrier released before its late commit')
+      assert.equal(late.clicks, 2)
+
+      // Flow B: the ordinary next click. Its post-click cooling starts while
+      // flow A's collapse is still open and uncommitted.
+      const flowB = makeFlow('flow-b')
+      const bRow = makeRow({ 'data-tool': 'pwsh', 'data-state': 'running' }, { parent: flowB.column })
+      document.body.append(flowB.scroller)
+      await settle()
+      assert.equal(timers.size, 1, 'flow B mount barrier')
+      flowB.scroller.dispatchEvent('scrollend')
+      await settle()
+      assert.equal(bRow.clicks, 1, 'flow B row expands after its mount settles')
+      assert.equal(timers.size, 1, 'flow B expand click barrier is active')
+      const bTimerId = [...timers.keys()][0]
+
+      // Flow C mounts and its own mount barrier is released while flow B's
+      // click barrier is still cooling. Its running row must stay queued.
+      const flowC = makeFlow('flow-c')
+      const cRow = makeRow({ 'data-tool': 'skill', 'data-state': 'running' }, { parent: flowC.column })
+      document.body.append(flowC.scroller)
+      await settle()
+      assert.equal(timers.size, 2, 'flow C mount barrier coexists with flow B click barrier')
+      flowC.scroller.dispatchEvent('scrollend')
+      await settle()
+      assert.equal(timers.size, 1)
+      assert.equal(timers.has(bTimerId), true)
+      assert.equal(cRow.clicks, 0, 'flow C row waits while flow B click barrier is cooling')
+
+      // The delayed flow A aria-expanded=false commit lands now. It adds a
+      // second click barrier while flow B's click barrier is still active.
+      releaseCommit()
+      await settle()
+      assert.equal(late.toggle.getAttribute('aria-expanded'), 'false')
+      assert.equal(timers.size, 2, 'flow A late-commit barrier and flow B click barrier coexist')
+      assert.equal(timers.has(bTimerId), true, 'the late commit does not reset flow B barrier')
+      const aTimerId = [...timers.keys()].find((id) => id !== bTimerId)
+      assert.notEqual(aTimerId, undefined)
+      assert.equal(cRow.clicks, 0, 'the waiting row stays queued while two flow click barriers are active')
+      assert.equal(flowA.scroller.listeners.get('scrollend')?.size, 1)
+      assert.equal(flowB.scroller.listeners.get('scrollend')?.size, 1)
+      assert.equal(flowC.scroller.listeners.get('scrollend')?.size, 0)
+
+      const savedFallbacks = new Map([...timers.entries()].map(([id, timer]) => [id, timer.run]))
+      const releaseA = () => flowA.scroller.dispatchEvent('scrollend')
+      const releaseB = () => flowB.scroller.dispatchEvent('scrollend')
+      const first = firstToRelease === 'a'
+        ? { release: releaseA, id: aTimerId, name: 'flow A late-commit' }
+        : { release: releaseB, id: bTimerId, name: 'flow B click' }
+      const second = firstToRelease === 'a'
+        ? { release: releaseB, id: bTimerId, name: 'flow B click' }
+        : { release: releaseA, id: aTimerId, name: 'flow A late-commit' }
+
+      // Releasing either barrier first must not open the global gate while
+      // the other flow's click barrier is still active. Its saved fallback
+      // callback is already inert and cannot release the remaining barrier.
+      first.release()
+      await settle()
+      assert.equal(cRow.clicks, 0, `${firstToRelease}: ${first.name} releasing first cannot open the gate while the other click barrier is active`)
+      assert.equal(cRow.toggle.getAttribute('aria-expanded'), 'false')
+      assert.equal(timers.has(first.id), false)
+      assert.equal(timers.has(second.id), true, 'the other flow keeps its own cooling timer')
+      savedFallbacks.get(first.id)()
+      await settle()
+      assert.equal(cRow.clicks, 0, 'the released barrier saved fallback is inert')
+      assert.equal(timers.has(second.id), true)
+
+      // Only after the second click barrier releases may flow C expand, and
+      // the waiting rows are neither lost nor clicked twice. Its own expand
+      // then arms a fresh post-click barrier, so the scheduler is not deadlocked.
+      second.release()
+      await settle()
+      assert.equal(cRow.clicks, 1, `${firstToRelease}: flow C expands only after both click barriers have released`)
+      assert.equal(cRow.toggle.getAttribute('aria-expanded'), 'true')
+      assert.equal(bRow.clicks, 1, 'flow B was not clicked again')
+      assert.equal(late.clicks, 2, 'the late-closed row is not clicked again')
+      assert.equal(timers.size, 1, 'the flow C expand starts its own post-click barrier')
+      assert.equal([...timers.values()][0].ms, 120)
+      assert.equal(flowA.scroller.listeners.get('scrollend')?.size, 0)
+      assert.equal(flowB.scroller.listeners.get('scrollend')?.size, 0)
+      assert.equal(flowC.scroller.listeners.get('scrollend')?.size, 1)
+      flowC.scroller.dispatchEvent('scrollend')
+      await settle()
+      assert.equal(timers.size, 0)
+      assert.equal(flowC.scroller.listeners.get('scrollend')?.size, 0)
+    } finally {
+      runtime.dispose()
+    }
+  }
+
+  // Both release orders: the late-commit barrier first and the ordinary click
+  // barrier first. Either must hold flow C until the other barrier releases.
+  await runScenario('a')
+  await runScenario('b')
 })
 
 /** [start, end] offsets of one `const NAME = { ... }` object literal. */

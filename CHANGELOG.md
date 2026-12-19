@@ -3,6 +3,26 @@
 > 本记录自 0.3.4 起维护，更早版本的变更未录入。
 > 每条只记录用户可见结论与兼容/破坏性说明；测试流水、逐轮设计论证与"本轮未做的项"见 git 历史与 README。
 
+## 0.5.36 — 运行中自动展开思考与工具调用、完成后自动折叠
+
+2026-12-19。纯客户端改动：更新已安装副本后重载页面即可，无需重启客户端。新增设置分区「对话显示」，默认开启。
+
+### 新增
+
+- **聊天过程行自动展开/折叠**：开启时（默认），聊天视图里处于进行中状态（`preparing`/`running`）的可折叠 Think 行与工具调用卡片（含 bash、program call、`ask_user_question`）出现即自动展开，状态离开进行中（`ok`/`error`/`stopped`）后自动折叠；页面加载或切换会话时已在运行的行也会在启动扫描时展开。仅折叠由本插件展开、且此后未被用户手动点击或按键操作过的行；运行期间手动操作过该行（展开或折叠）后不再自动改动它，已完成的历史行一律不触碰。
+- **设置分区「对话显示」**（`session-purge-disclosure`，中英双语）：一个原生复选框「运行中自动展开思考与工具调用，完成后自动折叠」，默认勾选，并说明手动操作优先。开关持久化到 `localStorage['dsh.session-purge.auto-disclosure']`（`'1'`/`'0'`；缺失或非法值视为开），切换立即生效：关闭即停止观察并保持已展开的行，重新开启会对当前正在运行的行重新扫描；关闭期间已经结束的行在重新开启后按历史行保留现状（不折叠）。
+- **实现方式与保护**：宿主没有可从外部设置行展开态的服务，插件用 `MutationObserver`（只订阅 `data-state`/`data-expanded`/`aria-expanded` 属性与 `childList` 子树）按 mutation 增量跟踪行，微任务合并，新增节点只在其子树内查询；合成点击前记录 `document.activeElement`，焦点被移走则恢复；同一元素同一动作 1 秒内不重复重试、累计最多 3 次点击，绝不形成点击循环；找不到控件、属性缺失、无 `MutationObserver`/`document` 时静默跳过。`apply()` 经 `ctx.effect` 启动，并在清理函数中断开观察、移除监听、清空跟踪表。
+
+### 测试
+
+测试 95→100（客户端 22→27）：新增自动展开/折叠决策纯函数矩阵（进行中→展开、结束后且由插件展开且未被触碰→折叠、用户触碰→不动、历史行→不动、已展开且运行中→幂等、重试间隔与次数上限）、偏好读写（缺失/`'0'`/`'1'`/非法值/存储异常）、`apply()` 新分区 meta 与无 DOM 环境下 `ctx.effect` 清理函数，以及基于最小假 DOM 的运行时用例（初始扫描展开 Think 行/工具卡片/`ask_user_question` 前导按钮、焦点恢复、手动点击后不折叠、历史行不动、关闭/重新开启扫描、释放后停止观察、每行重试上限）。
+
+### 兼容
+
+- 纯客户端改动：更新已安装副本后重载页面即可，无需重启客户端；路由、宿主半与数据语义不变。
+- 依赖 DSH 客户端内部 DOM 契约（非文档化 API），已按安装版 0.3.0-rc.4 源码复核（2026-12-19）：`ReasoningRow` 的 `data-variant="think"`/`data-state`/`data-expanded`、`DisclosureRow` 的 `[data-disclosure-row][role="button"][aria-expanded]` 与无 `expandOnRowClick` 时的前导 `button[aria-expanded]`、`ToolRow`/`bash-sample`/`QuestionToolRow` 的 `data-inspect-scope`+`data-variant`+`data-state`、`ProgramCallRow` 的 `data-program-call`+`data-state`；`ToolRowState` 取值为 `preparing`/`running`/`ok`/`error`/`stopped`。完成后整轮的折叠仍由宿主 `TurnProcessNodeView` 负责，本插件不处理；步骤分组头（`[data-step-process]`/`button[data-process-activity]`）没有运行态信号且默认 detailed 模式下运行轮次是平铺的，不纳入自动展开，避免触碰历史分组。
+- 真机端到端尚未验证，手动验证步骤见交接文档。
+
 ## 0.5.35 — 修复插件未等待 locale 服务而显示英文
 
 2026-12-15。纯客户端改动：更新已安装副本后重载页面即可，无需重启客户端。

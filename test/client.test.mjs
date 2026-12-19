@@ -107,18 +107,22 @@ test('the bundle registers the plugin contract under the expected id', () => {
   assert.equal(typeof plugin.__internals, 'object')
 })
 
-test('apply registers the settings panel and the redact overlay', () => {
+test('apply registers both settings sections and the redact overlay', () => {
   const { plugin } = loadBundle()
   const { ctx, injected, registered } = applyContext(makeLocale('zh'))
 
   plugin.apply(ctx)
 
-  assert.deepEqual(injected, ['shell.overlay', 'settings.section'])
+  assert.deepEqual(injected, ['shell.overlay', 'settings.section', 'settings.section'])
   assert.deepEqual(registered[0].meta, { name: 'shell.overlay', id: 'session-purge-redact', order: 121 })
   const { label, ...settingsMeta } = registered[1].meta
   assert.deepEqual(settingsMeta, { name: 'settings.section', id: 'session-purge', order: 45 })
   assert.equal(typeof label, 'function', 'the settings nav label must be a locale-following thunk')
   assert.equal(label(), '会话清理')
+  const { label: disclosureLabel, ...disclosureMeta } = registered[2].meta
+  assert.deepEqual(disclosureMeta, { name: 'settings.section', id: 'session-purge-disclosure', order: 46 })
+  assert.equal(typeof disclosureLabel, 'function', 'the conversation display label must follow the language too')
+  assert.equal(disclosureLabel(), '对话显示')
   for (const item of registered) assert.equal(typeof item.component, 'function')
 })
 
@@ -132,23 +136,31 @@ test('apply takes the language from the locale service and the nav label follows
 
   plugin.apply(ctx)
   const label = registered[1].meta.label
+  const disclosureLabel = registered[2].meta.label
   assert.equal(label(), '会话清理', 'the active service language wins over the served lang="en"')
+  assert.equal(disclosureLabel(), '对话显示')
   assert.equal(plugin.__internals.tr('刷新'), '刷新')
-  assert.equal(effects.length, 1)
+  assert.equal(effects.length, 2)
   assert.equal(effects[0].label, 'session-purge: locale')
+  assert.equal(effects[1].label, 'session-purge: auto-disclosure')
+  assert.equal(typeof effects[1].dispose, 'function')
 
   // The subscription lives at plugin scope: currentLocale follows a switch
   // even while no panel component is mounted to subscribe on its own.
   locale.setActive('en')
   assert.equal(label(), 'Session cleanup')
+  assert.equal(disclosureLabel(), 'Conversation display')
   assert.equal(plugin.__internals.tr('刷新'), 'Refresh')
   locale.setActive('zh')
   assert.equal(label(), '会话清理')
+  assert.equal(disclosureLabel(), '对话显示')
   assert.equal(plugin.__internals.tr('刷新'), '刷新')
 
   // Cordis disposes the effect on unload; a stale listener must not survive.
   effects[0].dispose()
   assert.equal(locale.listenerCount(), 0)
+  effects[1].dispose()
+  effects[1].dispose()
 })
 
 test('route URLs resolve against document.baseURI and fall back to root-relative', () => {
@@ -709,6 +721,396 @@ test('the panel follows the interface language for copy and summaries', () => {
   )
   assert.equal(en.DYN.en.rowDetail('s1', 'C:/work'), 'id: s1\ncwd: C:/work')
   assert.equal(zh.DYN.zh.rowDetail('s1', null), 'id：s1')
+})
+
+test('auto disclosure expands running rows, collapses only its own rows when settled, and never loops', () => {
+  const { autoDisclosureAction } = loadBundle().plugin.__internals
+  const at = (patch) => autoDisclosureAction({
+    state: 'running', expanded: false, autoExpanded: false, userTouched: false,
+    attempts: 0, lastAction: null, lastAttemptAt: -Infinity, now: 5000,
+    ...patch,
+  })
+
+  // Running, collapsed, untouched → expand. Idempotent while still open.
+  assert.equal(at({}), 'expand')
+  assert.equal(at({ state: 'preparing' }), 'expand')
+  assert.equal(at({ expanded: true }), null, 'an already open running row is left alone')
+
+  // Settled states collapse only rows this plugin expanded and nobody touched.
+  for (const state of ['ok', 'error', 'stopped']) {
+    assert.equal(
+      at({ state, expanded: true, autoExpanded: true, lastAction: 'expand', lastAttemptAt: 1000, now: 1200 }),
+      'collapse',
+      `${state} after a plugin expand collapses`,
+    )
+  }
+  assert.equal(at({ state: 'ok', expanded: true }), null, 'a settled row this plugin never expanded is history')
+  assert.equal(at({ state: 'ok', expanded: false, autoExpanded: true }), null)
+  assert.equal(at({ state: 'ok', expanded: true, autoExpanded: true, userTouched: true }), null, 'a manual row keeps the reader choice')
+  assert.equal(at({ state: 'running', expanded: false, userTouched: true }), null, 'a manual collapse is not reopened either')
+  assert.equal(at({ state: 'running', expanded: true, autoExpanded: true }), null)
+
+  // Unknown/missing state and malformed expanded never act.
+  assert.equal(at({ state: 'mystery' }), null)
+  assert.equal(at({ state: undefined }), null)
+  assert.equal(at({ expanded: null }), null)
+  assert.equal(autoDisclosureAction(), null)
+
+  // Retries: the same action within 1 s is skipped; the opposite action is
+  // allowed immediately (a short tool call finishing right after the expand click).
+  assert.equal(at({ lastAction: 'expand', lastAttemptAt: 4800 }), null, 'expand is not retried within 1 s')
+  assert.equal(at({ lastAction: 'expand', lastAttemptAt: 3999 }), 'expand', 'one second later a retry is allowed')
+  assert.equal(
+    at({ state: 'ok', expanded: true, autoExpanded: true, lastAction: 'expand', lastAttemptAt: 4800 }),
+    'collapse',
+    'collapse right after expand is not a retry',
+  )
+  assert.equal(
+    at({ state: 'ok', expanded: true, autoExpanded: true, lastAction: 'collapse', lastAttemptAt: 4800 }),
+    null,
+    'collapse retries are spaced too',
+  )
+  // Every click counts: at three attempts the row is never clicked again.
+  assert.equal(at({ attempts: 2 }), 'expand')
+  assert.equal(at({ attempts: 3 }), null)
+  assert.equal(at({ state: 'ok', expanded: true, autoExpanded: true, attempts: 3 }), null)
+  assert.equal(
+    at({ state: 'ok', expanded: true, autoExpanded: true, attempts: 2, lastAction: 'collapse', lastAttemptAt: 1000, now: 5000 }),
+    'collapse',
+  )
+})
+
+test('the auto-disclosure preference defaults on and stores only 1/0 under its own key', () => {
+  const { autoDisclosureKey, readAutoDisclosure, writeAutoDisclosure } = loadBundle().plugin.__internals
+  assert.equal(autoDisclosureKey, 'dsh.session-purge.auto-disclosure')
+  const makeStorage = (initial) => {
+    const data = new Map(initial === undefined ? [] : Object.entries(initial))
+    return {
+      data,
+      getItem: (key) => (data.has(key) ? data.get(key) : null),
+      setItem: (key, value) => { data.set(key, String(value)) },
+    }
+  }
+  const KEY = autoDisclosureKey
+  assert.equal(readAutoDisclosure(makeStorage()), true, 'missing → on')
+  assert.equal(readAutoDisclosure(makeStorage({ [KEY]: '1' })), true)
+  assert.equal(readAutoDisclosure(makeStorage({ [KEY]: '0' })), false)
+  assert.equal(readAutoDisclosure(makeStorage({ [KEY]: '' })), true, 'an empty value is invalid → on')
+  assert.equal(readAutoDisclosure(makeStorage({ [KEY]: 'false' })), true, 'unknown values mean on')
+  assert.equal(readAutoDisclosure(null), true)
+  assert.equal(readAutoDisclosure({ getItem() { throw new Error('blocked') } }), true)
+  // The module-level default in a non-browser environment is on as well.
+  assert.equal(loadBundle({ hasDocument: false }).plugin.__internals.readAutoDisclosure(), true)
+
+  const storage = makeStorage()
+  assert.equal(writeAutoDisclosure(false, storage), false)
+  assert.equal(storage.data.get(KEY), '0')
+  assert.equal(readAutoDisclosure(storage), false)
+  assert.equal(writeAutoDisclosure(true, storage), true)
+  assert.equal(storage.data.get(KEY), '1')
+  assert.equal(readAutoDisclosure(storage), true)
+  // A storage that refuses writes still reports the caller's intended value.
+  assert.equal(writeAutoDisclosure(false, { setItem() { throw new Error('quota') } }), false)
+  assert.equal(writeAutoDisclosure(undefined, storage), false, 'only an explicit true turns it on')
+})
+
+test('apply wires the conversation display section and a DOM observer effect that survives a missing DOM', () => {
+  // No document at all, and a document without body/MutationObserver: both
+  // must leave apply happy and hand ctx.effect a cleanup function.
+  for (const options of [{ hasDocument: false }, {}]) {
+    const { plugin } = loadBundle(options)
+    const { ctx, injected, registered, effects } = applyContext(makeLocale('zh'))
+    assert.doesNotThrow(() => plugin.apply(ctx))
+    assert.deepEqual(injected, ['shell.overlay', 'settings.section', 'settings.section'])
+    assert.equal(registered.length, 3)
+    const disclosure = registered[2].meta
+    assert.deepEqual(Object.keys(disclosure).sort(), ['id', 'label', 'name', 'order'])
+    assert.equal(disclosure.name, 'settings.section')
+    assert.equal(disclosure.id, 'session-purge-disclosure')
+    assert.equal(disclosure.order, 46)
+    assert.equal(typeof disclosure.label, 'function')
+    assert.equal(disclosure.label(), '对话显示')
+    assert.equal(typeof registered[2].component, 'function')
+    assert.deepEqual(effects.map((item) => item.label), ['session-purge: locale', 'session-purge: auto-disclosure'])
+    assert.equal(typeof effects[1].dispose, 'function')
+    assert.doesNotThrow(() => effects[1].dispose())
+    assert.doesNotThrow(() => effects[1].dispose())
+  }
+})
+
+/**
+ * Minimal browser-shaped DOM for the auto-disclosure runtime: attributes, tree
+ * queries, synthetic clicks and a synchronous MutationObserver. Only the
+ * selectors the runtime itself uses are supported.
+ */
+function makeFakeDom() {
+  const matchesSimple = (element, simple) => {
+    const match = /^([a-z]+)?((?:\[[^\]]+\])*)$/i.exec(simple.trim())
+    assert.notEqual(match, null, `unsupported selector part: ${simple}`)
+    if (match[1] !== undefined && element.tagName !== match[1].toUpperCase()) return false
+    for (const part of match[2].matchAll(/\[([^=\]]+)(?:="([^"]*)")?\]/g)) {
+      if (!element.hasAttribute(part[1])) return false
+      if (part[2] !== undefined && element.getAttribute(part[1]) !== part[2]) return false
+    }
+    return true
+  }
+  const matches = (element, selector) => selector.split(',').some((branch) => {
+    const parts = branch.trim().split(/\s*>\s*/)
+    if (parts.length === 1) return matchesSimple(element, parts[0])
+    assert.equal(parts.length, 2, `unsupported selector: ${branch}`)
+    return matchesSimple(element, parts[1]) && element.parentNode?.nodeType === 1 && matchesSimple(element.parentNode, parts[0])
+  })
+
+  class FakeElement {
+    constructor(tagName, attributes, document) {
+      this.nodeType = 1
+      this.tagName = tagName.toUpperCase()
+      this.attributes = new Map(Object.entries(attributes ?? {}))
+      this.children = []
+      this.parentNode = null
+      this.ownerDocument = document
+      this.onClick = null
+      this.disabled = false
+    }
+    get isConnected() { let node = this; while (node.parentNode) node = node.parentNode; return node === this.ownerDocument.body }
+    getAttribute(name) { return this.attributes.has(name) ? this.attributes.get(name) : null }
+    hasAttribute(name) { return this.attributes.has(name) }
+    setAttribute(name, value) {
+      const next = String(value)
+      if (this.attributes.get(name) === next) return
+      this.attributes.set(name, next)
+      this.ownerDocument.attributeChanged(this, name)
+    }
+    removeAttribute(name) {
+      if (!this.attributes.has(name)) return
+      this.attributes.delete(name)
+      this.ownerDocument.attributeChanged(this, name)
+    }
+    append(...children) {
+      for (const child of children) { child.parentNode = this; this.children.push(child) }
+      this.ownerDocument.childrenAdded(this, children)
+      return this
+    }
+    matches(selector) { return matches(this, selector) }
+    closest(selector) {
+      let node = this
+      while (node?.nodeType === 1) { if (node.matches(selector)) return node; node = node.parentNode }
+      return null
+    }
+    querySelectorAll(selector) {
+      const found = []
+      const walk = (element) => {
+        for (const child of element.children) { if (child.matches(selector)) found.push(child); walk(child) }
+      }
+      walk(this)
+      return found
+    }
+    querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null }
+    click() {
+      this.ownerDocument.dispatch('click', this)
+      this.onClick?.({ target: this, currentTarget: this })
+    }
+    focus() { this.ownerDocument.activeElement = this }
+    blur() { if (this.ownerDocument.activeElement === this) this.ownerDocument.activeElement = this.ownerDocument.body }
+  }
+
+  class FakeDocument {
+    constructor() {
+      this.listeners = new Map()
+      this.observer = null
+      this.body = null
+      this.documentElement = null
+      this.activeElement = null
+    }
+    addEventListener(type, listener, capture) {
+      const key = `${type}:${capture === true}`
+      if (!this.listeners.has(key)) this.listeners.set(key, new Set())
+      this.listeners.get(key).add(listener)
+    }
+    removeEventListener(type, listener, capture) { this.listeners.get(`${type}:${capture === true}`)?.delete(listener) }
+    dispatch(type, target) { for (const listener of [...(this.listeners.get(`${type}:true`) ?? [])]) listener({ type, target }) }
+    attributeChanged(target, name) { this.observer?.record({ type: 'attributes', target, attributeName: name }) }
+    childrenAdded(target, added) { this.observer?.record({ type: 'childList', target, addedNodes: [...added] }) }
+  }
+
+  class FakeMutationObserver {
+    constructor(callback) { this.callback = callback; this.active = false; this.target = null; this.options = null; this.document = null }
+    observe(target, options) {
+      this.target = target
+      this.options = options
+      this.document = target.ownerDocument
+      this.document.observer = this
+      this.active = true
+    }
+    disconnect() { this.active = false; if (this.document?.observer === this) this.document.observer = null }
+    record(record) { if (this.active) this.callback([record], this) }
+  }
+
+  const document = new FakeDocument()
+  const body = new FakeElement('body', {}, document)
+  document.body = body
+  document.documentElement = body
+  document.activeElement = body
+  const makeRow = (attributes, { buttonToggle = false, focusOnClick = false } = {}) => {
+    const root = new FakeElement('div', attributes, document)
+    const disclosure = new FakeElement('div', {}, document)
+    const header = new FakeElement('div', { 'data-disclosure-header': '' }, document)
+    const rowEl = new FakeElement('div', buttonToggle
+      ? { 'data-disclosure-row': '' }
+      : { 'data-disclosure-row': '', role: 'button', tabindex: '0', 'aria-expanded': 'false' }, document)
+    let toggle = rowEl
+    if (buttonToggle) {
+      toggle = new FakeElement('button', { type: 'button', 'aria-label': 'Question', 'aria-expanded': 'false' }, document)
+      rowEl.append(toggle)
+    }
+    header.append(rowEl)
+    disclosure.append(header)
+    root.append(disclosure)
+    body.append(root)
+    const row = { root, toggle, clicks: 0 }
+    const setExpanded = (expanded) => {
+      toggle.setAttribute('aria-expanded', expanded ? 'true' : 'false')
+      if (attributes['data-variant'] === 'think') {
+        if (expanded) root.setAttribute('data-expanded', '')
+        else root.removeAttribute('data-expanded')
+      }
+    }
+    row.setExpanded = setExpanded
+    toggle.onClick = () => {
+      row.clicks += 1
+      setExpanded(toggle.getAttribute('aria-expanded') !== 'true')
+      if (focusOnClick) toggle.focus()
+    }
+    return row
+  }
+  return { document, makeRow, FakeElement, FakeMutationObserver }
+}
+
+test('the auto-disclosure runtime expands running rows, collapses only its own and restores focus', async () => {
+  const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
+  const { document, makeRow, FakeElement, FakeMutationObserver } = makeFakeDom()
+  const settle = async () => { for (let i = 0; i < 10; i++) await Promise.resolve() }
+  const clock = 100000
+
+  const input = new FakeElement('textarea', {}, document)
+  document.body.append(input)
+  document.activeElement = input
+  // Rows already on screen before the plugin starts (page load / session switch).
+  const think = makeRow({ 'data-variant': 'think', 'data-state': 'running' }, { focusOnClick: true })
+  const tool = makeRow({ 'data-inspect-scope': '', 'data-variant': 'write', 'data-tool': 'write', 'data-state': 'running' })
+  const question = makeRow(
+    { 'data-inspect-scope': '', 'data-variant': 'others', 'data-tool': 'ask_user_question', 'data-state': 'running' },
+    { buttonToggle: true },
+  )
+  const history = makeRow({ 'data-inspect-scope': '', 'data-variant': 'read', 'data-tool': 'read', 'data-state': 'ok' })
+  history.setExpanded(true)
+
+  const runtime = createAutoDisclosureRuntime({
+    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => clock, defer: (run) => queueMicrotask(run),
+  })
+
+  await settle()
+  assert.equal(think.toggle.getAttribute('aria-expanded'), 'true', 'a running Think row is expanded at startup')
+  assert.equal(tool.toggle.getAttribute('aria-expanded'), 'true', 'a running tool card is expanded at startup')
+  assert.equal(question.toggle.getAttribute('aria-expanded'), 'true', 'the leading button of ask_user_question is used')
+  assert.equal(think.root.getAttribute('data-expanded'), '', 'the Think root mirrors the expanded state')
+  assert.equal(history.toggle.getAttribute('aria-expanded'), 'true')
+  assert.equal(history.clicks, 0, 'a finished historical row is never clicked')
+  assert.equal(document.activeElement, input, 'a click that focuses the row does not steal the composer focus')
+
+  // The reader collapses the running tool row by hand: no auto collapse later.
+  tool.toggle.click()
+  await settle()
+  assert.equal(tool.toggle.getAttribute('aria-expanded'), 'false')
+  assert.equal(tool.clicks, 2, 'one plugin expand click + one user click')
+
+  // All three rows settle; only the untouched plugin-opened rows collapse.
+  think.root.setAttribute('data-state', 'ok')
+  tool.root.setAttribute('data-state', 'ok')
+  question.root.setAttribute('data-state', 'ok')
+  await settle()
+  assert.equal(think.toggle.getAttribute('aria-expanded'), 'false')
+  assert.equal(think.root.getAttribute('data-expanded'), null)
+  assert.equal(think.clicks, 2, 'one expand + one collapse click for the untouched Think row')
+  assert.equal(question.toggle.getAttribute('aria-expanded'), 'false')
+  assert.equal(question.clicks, 2, 'the leading button also toggles back closed')
+  assert.equal(tool.toggle.getAttribute('aria-expanded'), 'false')
+  assert.equal(tool.clicks, 2, 'the manually touched row is not clicked again by the plugin')
+  assert.equal(history.toggle.getAttribute('aria-expanded'), 'true')
+  assert.equal(history.clicks, 0)
+  assert.equal(document.activeElement, input)
+
+  // Later state noise on settled rows never produces another click.
+  think.root.setAttribute('data-state', 'error')
+  think.root.setAttribute('data-state', 'ok')
+  await settle()
+  assert.equal(think.clicks, 2)
+
+  // A row mounted while the observer is live is picked up from the added node.
+  const held = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
+  await settle()
+  assert.equal(held.toggle.getAttribute('aria-expanded'), 'true', 'a newly mounted running row is expanded')
+  assert.equal(held.clicks, 1)
+
+  // Turning the switch off stops observation; turning it on rescans running rows.
+  // A row that finished while the switch was off is history after re-enabling.
+  runtime.setEnabled(false)
+  held.root.setAttribute('data-state', 'ok')
+  await settle()
+  assert.equal(held.toggle.getAttribute('aria-expanded'), 'true', 'nothing collapses while the switch is off')
+  assert.equal(held.clicks, 1)
+  const late = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
+  await settle()
+  assert.equal(late.toggle.getAttribute('aria-expanded'), 'false', 'nothing happens while the switch is off')
+  assert.equal(late.clicks, 0)
+  runtime.setEnabled(true)
+  await settle()
+  assert.equal(held.toggle.getAttribute('aria-expanded'), 'true', 'a row that settled while off stays expanded after re-enabling')
+  assert.equal(held.clicks, 1)
+  assert.equal(late.toggle.getAttribute('aria-expanded'), 'true', 're-enabling applies to the rows running now')
+  assert.equal(late.clicks, 1)
+
+  // Disposal stops the observer and drops the row's pending collapse.
+  runtime.dispose()
+  late.root.setAttribute('data-state', 'ok')
+  await settle()
+  assert.equal(late.toggle.getAttribute('aria-expanded'), 'true')
+  assert.equal(late.clicks, 1)
+  assert.equal(document.observer, null)
+})
+
+test('the auto-disclosure runtime caps retries per row and never clicks on a timer', async () => {
+  const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
+  const { document, makeRow, FakeMutationObserver } = makeFakeDom()
+  const settle = async () => { for (let i = 0; i < 10; i++) await Promise.resolve() }
+  let clock = 50000
+  const stubborn = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
+  // A host handler that ignores the synthetic click: aria-expanded stays false.
+  stubborn.toggle.onClick = () => { stubborn.clicks += 1 }
+  const runtime = createAutoDisclosureRuntime({
+    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => clock, defer: (run) => queueMicrotask(run),
+  })
+  const blip = async (state) => { stubborn.root.setAttribute('data-state', state); await settle() }
+
+  await settle()
+  assert.equal(stubborn.clicks, 1, 'the first scan tries once')
+
+  // Any state mutation triggers a re-evaluation; within 1 s the same action is
+  // throttled, after 1 s it is retried, and after three clicks it stops forever.
+  clock += 500
+  await blip('preparing')
+  assert.equal(stubborn.clicks, 1, 'no retry within one second')
+  clock += 600
+  await blip('running')
+  assert.equal(stubborn.clicks, 2, 'retried after the interval')
+  clock += 1000
+  await blip('preparing')
+  assert.equal(stubborn.clicks, 3, 'third and last attempt')
+  clock += 5000
+  await blip('running')
+  await blip('preparing')
+  assert.equal(stubborn.clicks, 3, 'the per-element cap is final')
+  runtime.dispose()
 })
 
 /** [start, end] offsets of one `const NAME = { ... }` object literal. */

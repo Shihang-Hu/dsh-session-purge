@@ -881,12 +881,16 @@ test('an active redaction lock blocks another window while stale locks are recla
     return true
   })
   assert.equal(await exists(lockFile), true, 'the active lock belongs to the other request')
-  // A lock past its maximum age is reclaimed even if the pid was reused.
+  // A live owner is NEVER reclaimed by age (however old the lock is): a long
+  // redaction must not be raced by a second writer.
   await writeFile(lockFile, JSON.stringify({ pid: process.pid, acquiredAt: Date.now() - 60 * 60 * 1000, token: 'aged' }))
-  const reclaimed = await core.redactSession(ctx, HOME, LONE, { secrets: [secret] })
-  assert.equal(reclaimed.changedFiles, 1)
-  assert.equal(await exists(lockFile), false)
-  // A fresh lock whose owning pid no longer exists is stale immediately.
+  await assert.rejects(() => core.redactSession(ctx, HOME, LONE, { secrets: [secret] }), (error) => {
+    assert.equal(error.status, 409)
+    assert.match(error.messageEn, /already in progress/)
+    return true
+  })
+  assert.equal(await exists(lockFile), true, 'a live pid lock stays in place no matter how old it is')
+  // A lock whose owning pid no longer exists is stale immediately.
   await writeFile(lockFile, JSON.stringify({ pid: 2147483647, acquiredAt: Date.now(), token: 'dead' }))
   const deadOwner = await core.redactSession(ctx, HOME, LONE, { secrets: [secret] })
   assert.equal(deadOwner.failures, 0)
@@ -2046,4 +2050,714 @@ test('a legacy tombstone file moves to the state directory on first read', async
   assert.equal(file, join(HOME, 'state', 'dsh-session-purge', 'tombstones.json'))
   assert.equal(await exists(file), true)
   assert.equal(await exists(legacy), false, 'the migrated legacy copy is retired')
+})
+
+// --- host redaction hardening: deterministic lock reclaim + bounded async logs ---
+
+const LOCK_ONLY_A = 'session-77777777-7777-7777-7777-777777777777'
+const LOCK_ONLY_B = 'session-88888888-8888-8888-8888-888888888888'
+const LOCK_ONLY_C = 'session-99999999-9999-9999-9999-999999999999'
+const LOCK_ONLY_D = 'session-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'
+const LOCK_ONLY_E = 'session-bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb'
+
+async function clearRedactLockFiles(sessionId) {
+  await rm(core.redactLockPath(HOME, sessionId), { force: true })
+  await rm(core.redactReclaimDir(HOME, sessionId), { recursive: true, force: true })
+}
+
+const guardResidue = async (sessionId) => {
+  try {
+    return (await readdir(core.redactReclaimDir(HOME, sessionId))).filter((name) => name.endsWith('.guard'))
+  } catch (error) {
+    if (error?.code === 'ENOENT') return []
+    throw error
+  }
+}
+
+test('a live redaction lock is never reclaimed by age, while a dead-pid lock is reclaimed with no guard residue', async () => {
+  const id = LOCK_ONLY_A
+  await clearRedactLockFiles(id)
+  const lockFile = core.redactLockPath(HOME, id)
+  await mkdir(dirname(lockFile), { recursive: true })
+  const oldLive = JSON.stringify({ pid: process.pid, acquiredAt: Date.now() - 48 * 60 * 60 * 1000, token: 'live-old-token' })
+  await writeFile(lockFile, oldLive)
+  await assert.rejects(() => core.acquireRedactLock(HOME, id), (error) => {
+    assert.equal(error.status, 409)
+    assert.match(error.messageEn, /already in progress/)
+    return true
+  })
+  assert.equal(await readFile(lockFile, 'utf8'), oldLive, 'a live owner is never stolen because of age')
+  assert.equal(await exists(core.redactReclaimDir(HOME, id)), false, 'no guard is created when the owner is alive')
+
+  // Dead owner: stale immediately, even when acquiredAt/mtime are brand new.
+  await writeFile(lockFile, JSON.stringify({ pid: 2147483647, acquiredAt: Date.now(), token: 'dead-fresh-token' }))
+  const release = await core.acquireRedactLock(HOME, id)
+  const mine = JSON.parse(await readFile(lockFile, 'utf8'))
+  assert.equal(mine.pid, process.pid)
+  assert.notEqual(mine.token, 'dead-fresh-token')
+  assert.equal(await exists(core.redactReclaimDir(HOME, id)), false, 'the winner removed its guard and the empty guard dir')
+  await release()
+  assert.equal(await exists(lockFile), false)
+  assert.equal(await exists(core.redactReclaimDir(HOME, id)), false)
+})
+
+test('a reclaimer that observed a stale lock never deletes the fresh lock another request installed', async () => {
+  const id = LOCK_ONLY_B
+  await clearRedactLockFiles(id)
+  const lockFile = core.redactLockPath(HOME, id)
+  await mkdir(dirname(lockFile), { recursive: true })
+  await writeFile(lockFile, JSON.stringify({ pid: 2147483647, acquiredAt: Date.now(), token: 'observed-stale' }))
+
+  const fsp = await import('node:fs/promises')
+  let releaseBlocked
+  const blocked = new Promise((resolve) => { releaseBlocked = resolve })
+  let announceBlocked
+  const reached = new Promise((resolve) => { announceBlocked = resolve })
+  let gated = false
+  const lateIo = {
+    readFile: async (path, ...args) => {
+      const raw = await fsp.readFile(path, ...args)
+      if (path === lockFile && !gated) {
+        gated = true
+        announceBlocked()
+        await blocked
+      }
+      return raw
+    },
+  }
+
+  // The late caller reads the stale lock and pauses BEFORE deciding/acting.
+  const late = core.acquireRedactLock(HOME, id, { io: lateIo })
+  await reached
+  // A competing request now wins the reclaim and installs a fresh lock.
+  const releaseWinner = await core.acquireRedactLock(HOME, id)
+  const freshText = await readFile(lockFile, 'utf8')
+  assert.equal(JSON.parse(freshText).pid, process.pid)
+  assert.notEqual(JSON.parse(freshText).token, 'observed-stale')
+
+  // Resume the late caller: it must re-check under its guard, never rm blindly.
+  releaseBlocked()
+  await assert.rejects(late, (error) => {
+    assert.equal(error.status, 409)
+    assert.match(error.messageEn, /already in progress|being reclaimed/)
+    return true
+  })
+  assert.equal(await readFile(lockFile, 'utf8'), freshText, 'the fresh lock is still the winner\'s exact lock')
+  assert.deepEqual(await guardResidue(id), [], 'the late caller left no guard behind')
+  await releaseWinner()
+  assert.equal(await exists(lockFile), false)
+})
+
+test('concurrent stale-lock reclaimers yield exactly one winner and leave no guard residue', async () => {
+  const id = LOCK_ONLY_C
+  await clearRedactLockFiles(id)
+  const lockFile = core.redactLockPath(HOME, id)
+  await mkdir(dirname(lockFile), { recursive: true })
+  await writeFile(lockFile, JSON.stringify({ pid: 2147483647, acquiredAt: Date.now(), token: 'stale-race-token' }))
+
+  const fsp = await import('node:fs/promises')
+  let arrived = 0
+  let releaseBoth
+  const bothRead = new Promise((resolve) => { releaseBoth = resolve })
+  const makeIo = () => {
+    let gated = false
+    return {
+      readFile: async (path, ...args) => {
+        const raw = await fsp.readFile(path, ...args)
+        if (path === lockFile && !gated) {
+          gated = true
+          arrived++
+          if (arrived === 2) releaseBoth()
+          await bothRead
+        }
+        return raw
+      },
+    }
+  }
+
+  const [a, b] = await Promise.allSettled([
+    core.acquireRedactLock(HOME, id, { io: makeIo() }),
+    core.acquireRedactLock(HOME, id, { io: makeIo() }),
+  ])
+  const fulfilled = [a, b].filter((result) => result.status === 'fulfilled')
+  const rejected = [a, b].filter((result) => result.status === 'rejected')
+  assert.equal(fulfilled.length, 1, 'exactly one reclaimer may win')
+  assert.equal(rejected.length, 1)
+  assert.equal(rejected[0].reason?.status, 409)
+  assert.match(rejected[0].reason?.messageEn, /being reclaimed by another request|already in progress/)
+  const held = JSON.parse(await readFile(lockFile, 'utf8'))
+  assert.equal(held.pid, process.pid)
+  assert.notEqual(held.token, 'stale-race-token')
+  assert.deepEqual(await guardResidue(id), [], 'the winner cleaned every guard for the stale token')
+  await fulfilled[0].value()
+  assert.equal(await exists(lockFile), false)
+  assert.deepEqual(await guardResidue(id), [])
+})
+
+test('dead reclaim guards are superseded; live guards block retryably; corrupt guards fail clearly', async () => {
+  const id = LOCK_ONLY_D
+  await clearRedactLockFiles(id)
+  const lockFile = core.redactLockPath(HOME, id)
+  const guardDir = core.redactReclaimDir(HOME, id)
+  const seed = async (token) => {
+    await mkdir(dirname(lockFile), { recursive: true })
+    await writeFile(lockFile, JSON.stringify({ pid: 2147483647, acquiredAt: Date.now(), token }))
+  }
+  const keyFor = async () => core.redactReclaimKey(await readFile(lockFile, 'utf8'))
+
+  // Crash residue: epoch 1's owner pid is dead, so epoch 2 may take over.
+  await seed('stale-with-dead-guard')
+  let key = await keyFor()
+  await mkdir(guardDir, { recursive: true })
+  await writeFile(join(guardDir, `${key}.1.guard`), JSON.stringify({ pid: 2147483647, epoch: 1, guardToken: 'crashed' }))
+  let release = await core.acquireRedactLock(HOME, id)
+  assert.equal(JSON.parse(await readFile(lockFile, 'utf8')).pid, process.pid)
+  assert.deepEqual(await guardResidue(id), [])
+  await release()
+  await clearRedactLockFiles(id)
+
+  // Live guard owner: retryable 409, stale lock and live guard untouched.
+  await seed('stale-with-live-guard')
+  key = await keyFor()
+  await mkdir(guardDir, { recursive: true })
+  const liveGuard = join(guardDir, `${key}.1.guard`)
+  await writeFile(liveGuard, JSON.stringify({ pid: process.pid, epoch: 1, guardToken: 'holder' }))
+  const heldByStale = await readFile(lockFile, 'utf8')
+  await assert.rejects(() => core.acquireRedactLock(HOME, id), (error) => {
+    assert.equal(error.status, 409)
+    assert.match(error.message, /另一个请求回收/)
+    assert.match(error.messageEn, /being reclaimed by another request/)
+    return true
+  })
+  assert.equal(await readFile(lockFile, 'utf8'), heldByStale, 'a live guard prevents removing the stale lock')
+  assert.equal(await exists(liveGuard), true, 'a live guard is never deleted by a contender')
+  await rm(liveGuard, { force: true })
+  await clearRedactLockFiles(id)
+
+  // Corrupt guard record: clear 503 bilingual error; retry works after cleanup.
+  await seed('stale-with-corrupt-guard')
+  key = await keyFor()
+  await mkdir(guardDir, { recursive: true })
+  const corruptGuard = join(guardDir, `${key}.1.guard`)
+  await writeFile(corruptGuard, '{not json')
+  const heldByCorrupt = await readFile(lockFile, 'utf8')
+  await assert.rejects(() => core.acquireRedactLock(HOME, id), (error) => {
+    assert.equal(error.status, 503)
+    assert.match(error.message, /保护记录损坏/)
+    assert.match(error.messageEn, /guard record is corrupt/)
+    assert.match(error.messageEn, /retry later/)
+    return true
+  })
+  assert.equal(await readFile(lockFile, 'utf8'), heldByCorrupt, 'the stale lock is kept for a safe retry')
+  await rm(corruptGuard, { force: true })
+  release = await core.acquireRedactLock(HOME, id)
+  await release()
+  assert.equal(await exists(lockFile), false)
+  await clearRedactLockFiles(id)
+})
+
+test('damaged redact locks are left alone while fresh and reclaimed through a raw-hash guard once old', async () => {
+  const id = LOCK_ONLY_E
+  await clearRedactLockFiles(id)
+  const lockFile = core.redactLockPath(HOME, id)
+  await mkdir(dirname(lockFile), { recursive: true })
+  await writeFile(lockFile, '{not json')
+  await assert.rejects(() => core.acquireRedactLock(HOME, id), (error) => {
+    assert.equal(error.status, 409)
+    assert.match(error.messageEn, /already in progress/)
+    return true
+  })
+  assert.equal(await readFile(lockFile, 'utf8'), '{not json', 'a freshly created unparseable lock is left to its writer')
+  assert.deepEqual(await guardResidue(id), [])
+
+  // Age the damaged lock past the fresh window: it is reclaimable (guarded).
+  const old = new Date(Date.now() - 60 * 1000)
+  await utimes(lockFile, old, old)
+  let release = await core.acquireRedactLock(HOME, id)
+  assert.equal(JSON.parse(await readFile(lockFile, 'utf8')).pid, process.pid)
+  assert.deepEqual(await guardResidue(id), [])
+  await release()
+  assert.equal(await exists(lockFile), false)
+
+  // A lock with no usable pid is treated the same way (fresh: busy; aged: reclaimable).
+  await writeFile(lockFile, JSON.stringify({ acquiredAt: Date.now(), token: 'pid-less' }))
+  await assert.rejects(() => core.acquireRedactLock(HOME, id), (error) => error.status === 409)
+  await utimes(lockFile, old, old)
+  release = await core.acquireRedactLock(HOME, id)
+  await release()
+  await clearRedactLockFiles(id)
+})
+
+test('lock release remains token-checked and never removes a newer owner', async () => {
+  const id = 'session-cccccccc-cccc-cccc-cccc-cccccccccccc'
+  await clearRedactLockFiles(id)
+  const lockFile = core.redactLockPath(HOME, id)
+  const release = await core.acquireRedactLock(HOME, id)
+  const newer = JSON.stringify({ pid: process.pid, acquiredAt: Date.now(), token: 'newer-owner' })
+  await writeFile(lockFile, newer)
+  await release()
+  assert.equal(await readFile(lockFile, 'utf8'), newer, 'the old release closure must not delete a newer token')
+  await clearRedactLockFiles(id)
+})
+
+test('redaction rejects an oversized log from stat alone with a bilingual error and leaves it untouched', async (t) => {
+  const zlib = await import('node:zlib')
+  if (typeof zlib.zstdCompressSync !== 'function' || typeof zlib.zstdDecompressSync !== 'function') {
+    t.skip('runtime has no zstd support')
+    return
+  }
+  const secret = 's3cret-value-EXAMPLE'
+  const dir = sessionDir(LONE)
+  await rm(dir, { recursive: true, force: true })
+  await mkdir(dir, { recursive: true })
+  const logFile = join(dir, 'session.v4.jsonl.zstd')
+  const original = Buffer.concat([
+    zlib.zstdCompressSync(Buffer.from(`${JSON.stringify({ n: 1, t: `key ${secret} end` })}\n`)),
+    zlib.zstdCompressSync(Buffer.from(`${JSON.stringify({ n: 2, t: 'tail' })}\n`)),
+  ])
+  await writeFile(logFile, original)
+
+  const fsp = await import('node:fs/promises')
+  let reads = 0
+  const io = {
+    readFile: (path, ...args) => { reads++; return fsp.readFile(path, ...args) },
+    writeFile: fsp.writeFile,
+    rename: fsp.rename,
+    rm: fsp.rm,
+  }
+  const limit = original.length - 1
+  await assert.rejects(
+    () => core.redactLogFile(logFile, { secrets: [secret], prefixes: [] }, io, { limits: { maxLogBytes: limit } }),
+    (error) => {
+      assert.equal(error.status, 413)
+      assert.match(error.message, /超过脱敏大小上限/)
+      assert.match(error.message, new RegExp(String(limit)))
+      assert.match(error.messageEn, /exceeds the redaction size limit/)
+      assert.match(error.messageEn, /untouched/)
+      assert.doesNotMatch(error.messageEn, /[\u4e00-\u9fff]/)
+      return true
+    },
+  )
+  assert.equal(reads, 0, 'an over-limit original is rejected before any readFile')
+  assert.deepEqual(await readFile(logFile), original, 'the original bytes are untouched')
+  assert.deepEqual((await readdir(dir)).filter((name) => name.includes('dsh-session-purge')), [])
+})
+
+test('decompressed output limits reject a zstd bomb per frame or in total with bilingual errors and no writes', async (t) => {
+  const zlib = await import('node:zlib')
+  if (typeof zlib.zstdCompressSync !== 'function' || typeof zlib.zstdDecompressSync !== 'function') {
+    t.skip('runtime has no zstd support')
+    return
+  }
+  const secret = 's3cret-value-EXAMPLE'
+  const dir = sessionDir(LONE)
+  await rm(dir, { recursive: true, force: true })
+  await mkdir(dir, { recursive: true })
+  const logFile = join(dir, 'session.v4.jsonl.zstd')
+  const bigLine = `${JSON.stringify({ n: 1, t: `${'x'.repeat(400)} ${secret} end` })}\n`
+  const original = Buffer.concat([
+    zlib.zstdCompressSync(Buffer.from(bigLine)),
+    zlib.zstdCompressSync(Buffer.from(bigLine)),
+    zlib.zstdCompressSync(Buffer.from(bigLine)),
+  ])
+  await writeFile(logFile, original)
+  const fsp = await import('node:fs/promises')
+  const writes = []
+  const io = {
+    readFile: (path, ...args) => fsp.readFile(path, ...args),
+    writeFile: (path, data, options) => { writes.push(path); return fsp.writeFile(path, data, options) },
+    rename: (from, to) => fsp.rename(from, to),
+    rm: (path, options) => fsp.rm(path, options),
+  }
+  const untouched = async () => {
+    assert.deepEqual(await readFile(logFile), original, 'the original log stays byte-identical')
+    assert.deepEqual(writes, [], 'no backup or staging file was written')
+    assert.deepEqual((await readdir(dir)).filter((name) => name.includes('dsh-session-purge')), [])
+  }
+
+  // Per-frame cap: the very first frame exceeds it.
+  await assert.rejects(
+    () => core.redactLogFile(logFile, { secrets: [secret], prefixes: [] }, io, { limits: { maxFrameBytes: 100 } }),
+    (error) => {
+      assert.equal(error.status, 413)
+      assert.match(error.message, /单个 zstd 帧解压输出超过脱敏上限/)
+      assert.match(error.messageEn, /per-frame output limit/)
+      assert.doesNotMatch(error.messageEn, /[\u4e00-\u9fff]/)
+      return true
+    },
+  )
+  await untouched()
+
+  // Total cap: every frame is under the per-frame cap, but their sum is not.
+  await assert.rejects(
+    () => core.redactLogFile(logFile, { secrets: [secret], prefixes: [] }, io, { limits: { maxFrameBytes: 10000, maxOutputBytes: 600 } }),
+    (error) => {
+      assert.equal(error.status, 413)
+      assert.match(error.message, /日志解压输出超过脱敏上限/)
+      assert.match(error.messageEn, /decompressed log exceeds the redaction output limit/)
+      return true
+    },
+  )
+  await untouched()
+})
+
+test('redaction refuses text growth beyond the output cap and a resulting log beyond the per-log cap', async (t) => {
+  const zlib = await import('node:zlib')
+  if (typeof zlib.zstdCompressSync !== 'function' || typeof zlib.zstdDecompressSync !== 'function') {
+    t.skip('runtime has no zstd support')
+    return
+  }
+  const dir = sessionDir(LONE)
+  await rm(dir, { recursive: true, force: true })
+  await mkdir(dir, { recursive: true })
+  const logFile = join(dir, 'session.v4.jsonl.zstd')
+  const line = `${'abcd1234x '.repeat(30)}\n` // 330 bytes before -> 570 bytes after redaction
+  const frames = [zlib.zstdCompressSync(Buffer.from(line)), zlib.zstdCompressSync(Buffer.from(line))]
+  const original = Buffer.concat(frames)
+  await writeFile(logFile, original)
+  const fsp = await import('node:fs/promises')
+
+  // Before-total = 660 <= 800, after-total = 1140 > 800: the rewritten TEXT
+  // limit must reject even though the original decompression fit.
+  await assert.rejects(
+    () => core.redactLogFile(logFile, { secrets: [], prefixes: ['abcd1234'] }, undefined, { limits: { maxOutputBytes: 800, maxFrameBytes: 1000 } }),
+    (error) => {
+      assert.equal(error.status, 413)
+      assert.match(error.message, /脱敏后的解压文本超过输出上限/)
+      assert.match(error.messageEn, /redacted text exceeds the redaction output limit/)
+      return true
+    },
+  )
+  assert.deepEqual(await readFile(logFile), original)
+  assert.deepEqual((await readdir(dir)).filter((name) => name.includes('dsh-session-purge')), [])
+
+  // Resulting compressed log limit: measure the honest redacted size with a
+  // probe copy first, then set the per-log cap one byte below it (still above
+  // the original).
+  const probe = join(dir, 'probe.zstd')
+  await writeFile(probe, original)
+  const probeEntry = await core.redactLogFile(probe, { secrets: [], prefixes: ['abcd1234'] })
+  assert.equal(probeEntry.changed, true)
+  const expectedAfter = probeEntry.bytesAfter
+  await rm(probe, { force: true })
+  assert.ok(expectedAfter > original.length + 1, `fixture precondition: redacted (${expectedAfter}) should exceed original (${original.length})`)
+  const writes = []
+  const io = {
+    readFile: (path, ...args) => fsp.readFile(path, ...args),
+    writeFile: (path, data, options) => { writes.push(path); return fsp.writeFile(path, data, options) },
+    rename: (from, to) => fsp.rename(from, to),
+    rm: (path, options) => fsp.rm(path, options),
+  }
+  const limit = expectedAfter - 1
+  await assert.rejects(
+    // writeChunkBytes: 1 flushes the first frame to staging, so the second
+    // frame's cap failure exercises cleanup of BOTH backup and staging.
+    () => core.redactLogFile(logFile, { secrets: [], prefixes: ['abcd1234'] }, io, { limits: { maxLogBytes: limit, writeChunkBytes: 1 } }),
+    (error) => {
+      assert.equal(error.status, 413)
+      assert.match(error.message, /脱敏后的日志超过单日志大小上限/)
+      assert.match(error.messageEn, /per-log size limit/)
+      assert.match(error.messageEn, /untouched/)
+      return true
+    },
+  )
+  assert.deepEqual(await readFile(logFile), original, 'a too-large rewritten log never replaces the original')
+  assert.ok(writes.some((path) => path.endsWith('.bak')), 'the rollback backup was written before staging')
+  assert.ok(writes.some((path) => path.endsWith('.tmp')), 'staging was attempted')
+  assert.deepEqual((await readdir(dir)).filter((name) => name.includes('dsh-session-purge')), [], 'backup and staging were cleaned up')
+})
+
+test('redaction rejects a log with more zstd frames than the per-log frame limit', async (t) => {
+  const zlib = await import('node:zlib')
+  if (typeof zlib.zstdCompressSync !== 'function' || typeof zlib.zstdDecompressSync !== 'function') {
+    t.skip('runtime has no zstd support')
+    return
+  }
+  const secret = 's3cret-value-EXAMPLE'
+  const dir = sessionDir(LONE)
+  await rm(dir, { recursive: true, force: true })
+  await mkdir(dir, { recursive: true })
+  const logFile = join(dir, 'session.v4.jsonl.zstd')
+  const original = Buffer.concat(Array.from({ length: 4 }, (_, i) =>
+    zlib.zstdCompressSync(Buffer.from(`${JSON.stringify({ n: i, t: `frame ${secret} end` })}\n`, 'utf8'))))
+  await writeFile(logFile, original)
+  assert.equal(core.REDACT_MAX_FRAMES > 0, true)
+  await assert.rejects(
+    () => core.redactLogFile(logFile, { secrets: [secret], prefixes: [] }, undefined, { limits: { maxFrames: 2 } }),
+    (error) => {
+      assert.equal(error.status, 413)
+      assert.match(error.message, /zstd 帧数超过脱敏上限/)
+      assert.match(error.messageEn, /too many zstd frames for redaction/)
+      assert.match(error.messageEn, /untouched/)
+      assert.doesNotMatch(error.messageEn, /[\u4e00-\u9fff]/)
+      return true
+    },
+  )
+  assert.deepEqual(await readFile(logFile), original)
+  assert.deepEqual((await readdir(dir)).filter((name) => name.includes('dsh-session-purge')), [])
+})
+
+test('redaction uses only injected async zstd, appends bounded staging chunks and yields to the event loop', async (t) => {
+  const zlib = await import('node:zlib')
+  if (typeof zlib.zstdCompressSync !== 'function' || typeof zlib.zstdDecompressSync !== 'function') {
+    t.skip('runtime has no zstd support')
+    return
+  }
+  const secret = 's3cret-value-EXAMPLE'
+  const dir = sessionDir(LONE)
+  await rm(dir, { recursive: true, force: true })
+  await mkdir(dir, { recursive: true })
+  const lines = [
+    JSON.stringify({ n: 1, t: `中文 multibyte ${secret} 🚀` }),
+    JSON.stringify({ n: 2, t: `prefix abcd1234XyZ9 tail 你好` }),
+    JSON.stringify({ n: 3, t: `another ${secret} 世界` }),
+    JSON.stringify({ n: 4, t: 'plain 数据' }),
+  ]
+  const frames = lines.map((line) => zlib.zstdCompressSync(Buffer.from(`${line}\n`, 'utf8')))
+  const original = Buffer.concat(frames)
+  const logFile = join(dir, 'session.v4.jsonl.zstd')
+  await writeFile(logFile, original)
+
+  const calls = { decompress: 0, compress: 0 }
+  const zstd = {
+    decompress: async (buffer, options) => {
+      calls.decompress++
+      await new Promise((resolve) => setTimeout(resolve, 1))
+      return new Promise((resolve, reject) => zlib.zstdDecompress(buffer, options ?? {}, (error, out) => (error ? reject(error) : resolve(out))))
+    },
+    compress: async (buffer) => {
+      calls.compress++
+      await new Promise((resolve) => setTimeout(resolve, 1))
+      return new Promise((resolve, reject) => zlib.zstdCompress(buffer, (error, out) => (error ? reject(error) : resolve(out))))
+    },
+  }
+  const fsp = await import('node:fs/promises')
+  const writes = []
+  const io = {
+    readFile: (path, ...args) => fsp.readFile(path, ...args),
+    writeFile: async (path, data, options) => {
+      writes.push({ path, length: data.length, flag: options?.flag })
+      return fsp.writeFile(path, data, options)
+    },
+    rename: (from, to) => fsp.rename(from, to),
+    rm: (path, options) => fsp.rm(path, options),
+  }
+
+  let ticks = 0
+  const timer = setInterval(() => { ticks++ }, 1)
+  let entry
+  try {
+    entry = await core.redactLogFile(logFile, { secrets: [secret], prefixes: ['abcd1234'] }, io, {
+      limits: { writeChunkBytes: 64 },
+      zstd,
+    })
+  } finally {
+    clearInterval(timer)
+  }
+  assert.equal(entry.changed, true)
+  assert.equal(entry.frames, frames.length)
+  assert.equal(calls.compress, frames.length, 'every frame was recompressed once through the injected ASYNC compressor')
+  assert.ok(calls.decompress >= frames.length * 3, 'frame detection, scan, rewrite and read-back all used the injected ASYNC decompressor')
+  assert.ok(ticks > 0, 'timers kept firing while frames were processed asynchronously')
+
+  const backupWrites = writes.filter((item) => item.path.endsWith('.bak'))
+  assert.equal(backupWrites.length, 1)
+  assert.equal(backupWrites[0].length, original.length)
+  assert.equal(writes[0].path, backupWrites[0].path, 'the backup is written before staging')
+  const stagingWrites = writes.filter((item) => item.path.includes('.dsh-session-purge.tmp'))
+  assert.ok(stagingWrites.length > 1, 'multiple frames are appended as chunks rather than one whole-log buffer')
+  assert.equal(stagingWrites[0].flag, 'wx')
+  assert.ok(stagingWrites.slice(1).every((item) => item.flag === 'a'), 'later chunks are appended')
+  assert.ok(stagingWrites.every((item) => item.length < entry.bytesAfter), 'no staging chunk holds the whole rewritten log')
+  assert.equal(stagingWrites.reduce((sum, item) => sum + item.length, 0), entry.bytesAfter)
+
+  const read = await readFile(logFile)
+  assert.equal(entry.bytesBefore, original.length)
+  assert.equal(entry.bytesAfter, read.length)
+  const starts = core.zstdFrameStarts(read, zlib.zstdDecompressSync)
+  assert.equal(starts.length, frames.length)
+  const text = Buffer.concat(starts.map((at, index) => zlib.zstdDecompressSync(read.subarray(at, index + 1 < starts.length ? starts[index + 1] : read.length)))).toString('utf8')
+  assert.equal(text.includes(secret), false)
+  assert.equal(text.includes('abcd1234XyZ9'), false)
+  assert.equal(text.includes('[REDACTED:s3cr…len20]'), true)
+  assert.equal(text.includes('abcd1234[REDACTED]'), true)
+  assert.equal(text.includes('中文 multibyte'), true)
+  assert.equal(text.includes('🚀'), true)
+  for (const line of text.split('\n')) if (line.trim()) assert.doesNotThrow(() => JSON.parse(line))
+  assert.equal(await exists(`${logFile}.dsh-session-purge.bak`), false)
+})
+
+test('multi-frame logs with multibyte text and a JSON line split across frames round-trip byte-faithfully', async (t) => {
+  const zlib = await import('node:zlib')
+  if (typeof zlib.zstdCompressSync !== 'function' || typeof zlib.zstdDecompressSync !== 'function') {
+    t.skip('runtime has no zstd support')
+    return
+  }
+  const secret = 's3cret-value-EXAMPLE'
+  const dir = sessionDir(LONE)
+  await rm(dir, { recursive: true, force: true })
+  await mkdir(dir, { recursive: true })
+  const line1 = JSON.stringify({ n: 1, t: `中文密钥 ${secret} 结束 🚀` })
+  const line2 = JSON.stringify({ n: 2, t: '前缀 abcd1234XyZ9 后面 🌟' })
+  const line3 = JSON.stringify({ n: 3, t: `safe 你好世界 ${secret} ok` })
+  const cut = line2.indexOf('abcd1234')
+  const pieces = [
+    `${line1}\n`,
+    line2.slice(0, cut), // line 2 is split across frames at a valid UTF-8 code-unit boundary
+    `${line2.slice(cut)}\n`,
+    `${line3}\n`,
+  ]
+  const frames = pieces.map((piece) => zlib.zstdCompressSync(Buffer.from(piece, 'utf8')))
+  const original = Buffer.concat(frames)
+  const logFile = join(dir, 'session.v4.jsonl.zstd')
+  await writeFile(logFile, original)
+
+  const entry = await core.redactLogFile(logFile, { secrets: [secret], prefixes: ['abcd1234'] })
+  assert.equal(entry.changed, true)
+  assert.equal(entry.frames, frames.length)
+  assert.equal(entry.bytesBefore, original.length)
+  assert.equal(entry.bytesAfter, (await stat(logFile)).size)
+  assert.equal(entry.replacements['[REDACTED:s3cr…len20]'], 2)
+  assert.equal(entry.replacements['abcd1234[REDACTED]'], 1)
+
+  const read = await readFile(logFile)
+  const starts = core.zstdFrameStarts(read, zlib.zstdDecompressSync)
+  assert.equal(starts.length, frames.length, 'frame count and order are preserved')
+  const text = Buffer.concat(starts.map((at, index) => zlib.zstdDecompressSync(read.subarray(at, index + 1 < starts.length ? starts[index + 1] : read.length)))).toString('utf8')
+  const mask = '[REDACTED:s3cr…len20]'
+  assert.equal(
+    text,
+    `${line1.split(secret).join(mask)}\n${line2.replace('abcd1234XyZ9', 'abcd1234[REDACTED]')}\n${line3.split(secret).join(mask)}\n`,
+  )
+  assert.equal(text.split('\n').length, `${line1}\n${line2}\n${line3}\n`.split('\n').length)
+  for (const line of text.split('\n')) if (line.trim()) assert.doesNotThrow(() => JSON.parse(line))
+  assert.equal(text.includes(secret), false)
+  assert.equal(await exists(`${logFile}.dsh-session-purge.bak`), false)
+  assert.deepEqual((await readdir(dir)).filter((name) => name.includes('dsh-session-purge')), [])
+})
+
+test('a post-rename read-back mismatch on a multibyte multi-frame log restores the exact original', async (t) => {
+  const zlib = await import('node:zlib')
+  if (typeof zlib.zstdCompressSync !== 'function' || typeof zlib.zstdDecompressSync !== 'function') {
+    t.skip('runtime has no zstd support')
+    return
+  }
+  const secret = 's3cret-value-EXAMPLE'
+  const dir = sessionDir(LONE)
+  await rm(dir, { recursive: true, force: true })
+  await mkdir(dir, { recursive: true })
+  const logFile = join(dir, 'session.v4.jsonl.zstd')
+  const original = Buffer.concat([
+    zlib.zstdCompressSync(Buffer.from(`${JSON.stringify({ n: 1, t: `中文 ${secret} 🚀` })}\n`, 'utf8')),
+    zlib.zstdCompressSync(Buffer.from(`${JSON.stringify({ n: 2, t: '系统 abcd1234XyZ9 tail' })}\n`, 'utf8')),
+    zlib.zstdCompressSync(Buffer.from(`${JSON.stringify({ n: 3, t: '多字节 你好 🌟' })}\n`, 'utf8')),
+  ])
+  await writeFile(logFile, original)
+  const backup = `${logFile}.dsh-session-purge.bak`
+  const fsp = await import('node:fs/promises')
+  let liveReads = 0
+  const io = {
+    readFile: async (path, ...args) => {
+      if (path === logFile && ++liveReads === 2) return Buffer.from('corrupted after rename')
+      return fsp.readFile(path, ...args)
+    },
+    writeFile: fsp.writeFile,
+    rename: fsp.rename,
+    rm: fsp.rm,
+  }
+  await assert.rejects(
+    () => core.redactLogFile(logFile, { secrets: [secret], prefixes: ['abcd1234'] }, io),
+    (error) => {
+      assert.match(error.message, /写回校验失败/)
+      assert.match(error.message, /已回滚原文件/)
+      assert.match(error.messageEn, /Write-back verification failed/)
+      assert.match(error.messageEn, /original file restored/)
+      return true
+    },
+  )
+  assert.equal(liveReads, 2)
+  assert.deepEqual(await readFile(logFile), original, 'the backup must restore the exact original bytes')
+  assert.equal(await exists(backup), false)
+  assert.deepEqual((await readdir(dir)).filter((name) => name.includes('dsh-session-purge')), [])
+})
+
+test('a secret split across two frames is still detected globally when another frame is rewritten', async (t) => {
+  const zlib = await import('node:zlib')
+  if (typeof zlib.zstdCompressSync !== 'function' || typeof zlib.zstdDecompressSync !== 'function') {
+    t.skip('runtime has no zstd support')
+    return
+  }
+  const dir = sessionDir(LONE)
+  await rm(dir, { recursive: true, force: true })
+  await mkdir(dir, { recursive: true })
+  const logFile = join(dir, 'session.v4.jsonl.zstd')
+  const splitSecret = 'abcdefghij'
+  const otherSecret = 'other-secret-123'
+  const frames = [
+    `${JSON.stringify({ n: 1, t: `rewrite ${otherSecret} end` })}\n`,
+    '{"n":2,"t":"abcde', // no newline: the same JSON line continues in the next frame
+    'fghij"}\n',
+  ].map((piece) => zlib.zstdCompressSync(Buffer.from(piece, 'utf8')))
+  const original = Buffer.concat(frames)
+  await writeFile(logFile, original)
+  await assert.rejects(
+    () => core.redactLogFile(logFile, { secrets: [splitSecret, otherSecret], prefixes: [] }),
+    (error) => {
+      assert.match(error.message, /脱敏后仍检测到敏感值/)
+      assert.match(error.messageEn, /A sensitive value is still present after redaction/)
+      return true
+    },
+  )
+  assert.deepEqual(await readFile(logFile), original, 'the aborted redaction must leave the original bytes untouched')
+  assert.deepEqual((await readdir(dir)).filter((name) => name.includes('dsh-session-purge')), [])
+})
+
+test('a per-file size-limit failure is bilingual and isolated while healthy logs of the session are still redacted', async (t) => {
+  const zlib = await import('node:zlib')
+  if (typeof zlib.zstdCompressSync !== 'function' || typeof zlib.zstdDecompressSync !== 'function') {
+    t.skip('runtime has no zstd support')
+    return
+  }
+  await buildHome({
+    sessions: [{ id: LONE }],
+    workspaceState: { global: { archivedSessionIds: [], pinnedSessionIds: [] }, tables: { workspaces: {} } },
+  })
+  const secret = 'good-secret-123'
+  const dir = sessionDir(LONE)
+  // buildHome seeds a placeholder session.v4.jsonl.zstd; only the two
+  // fixtures below should participate in this report.
+  await rm(join(dir, 'session.v4.jsonl.zstd'), { force: true })
+  const healthyFile = join(dir, 'healthy.zstd')
+  const oversizedFile = join(dir, 'oversized.zstd')
+  const healthy = zlib.zstdCompressSync(Buffer.from(`${JSON.stringify({ n: 1, t: `token ${secret} end` })}\n`, 'utf8'))
+  const oversized = Buffer.concat(Array.from({ length: 40 }, (_, i) =>
+    zlib.zstdCompressSync(Buffer.from(`${JSON.stringify({ n: i, t: `token ${secret} end ${i}` })}\n`, 'utf8'))))
+  await writeFile(healthyFile, healthy)
+  await writeFile(oversizedFile, oversized)
+  const limit = healthy.length + 16
+  assert.ok(oversized.length > limit, `fixture precondition: oversized (${oversized.length}) > limit (${limit}) >= healthy (${healthy.length})`)
+
+  const ctx = makeCtx({ ...makeGraph([{ id: LONE, origin: 'human' }]) })
+  const report = await core.redactSession(ctx, HOME, LONE, { secrets: [secret] }, { limits: { maxLogBytes: limit } })
+  assert.equal(report.failures, 1)
+  assert.equal(report.changedFiles, 1)
+  assert.equal(report.totalReplacements, 1)
+  const failed = report.files.find((item) => item.file === oversizedFile)
+  assert.ok(failed)
+  assert.equal(failed.changed, false)
+  assert.match(failed.error, /超过脱敏大小上限/)
+  assert.match(failed.errorEn, /exceeds the redaction size limit/)
+  assert.match(failed.errorEn, /untouched/)
+  assert.doesNotMatch(failed.errorEn, /[\u4e00-\u9fff]/)
+  assert.deepEqual(await readFile(oversizedFile), oversized, 'the oversized log is untouched')
+  const done = report.files.find((item) => item.file === healthyFile)
+  assert.equal(done.changed, true)
+  assert.equal(done.frames, 1)
+  const read = await readFile(healthyFile)
+  assert.equal(read.includes(Buffer.from(secret)), false)
+  const starts = core.zstdFrameStarts(read, zlib.zstdDecompressSync)
+  assert.equal(starts.length, 1)
+  assert.equal(zlib.zstdDecompressSync(read.subarray(starts[0])).toString('utf8').includes('[REDACTED:good…len15]'), true)
+  assert.deepEqual((await readdir(dir)).filter((name) => name.includes('dsh-session-purge')), [], 'no backup or staging left for either file')
+  await rm(dir, { recursive: true, force: true })
 })

@@ -2344,6 +2344,105 @@ test('auto-disclosure restarts the fallback wait when the first rows arrive insi
   runtime.dispose()
 })
 
+test('auto-disclosure waits for the scrollport to settle after collapsing a row before expanding the next running row', async () => {
+  const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
+  const { document, makeRow, FakeElement, FakeMutationObserver } = makeFakeDom()
+  const settle = async () => { for (let i = 0; i < 16; i++) await Promise.resolve() }
+  const timers = new Map()
+  let nextTimer = 1
+  const runtime = createAutoDisclosureRuntime({
+    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => 600000,
+    defer: (run) => queueMicrotask(run),
+    setTimeout: (run, ms) => { const id = nextTimer++; timers.set(id, { run, ms }); return id },
+    clearTimeout: (id) => { timers.delete(id) },
+  })
+  await settle()
+
+  const scroller = new FakeElement('div', { 'data-conversation-scroll': '' }, document)
+  const view = new FakeElement('div', {}, document)
+  const column = new FakeElement('div', { 'data-chat-flow': '' }, document)
+  view.append(column)
+  scroller.append(view)
+  document.body.append(scroller)
+
+  // The view's initial settle hold ends; the running Think row is opened by us.
+  const think = makeRow({ 'data-variant': 'think', 'data-state': 'running' }, { parent: column })
+  await settle()
+  assert.equal(think.clicks, 0, 'the first rows still wait for the initial view hold')
+  assert.equal(timers.size, 1)
+  ;[...timers.values()][0].run()
+  await settle()
+  assert.equal(think.clicks, 1)
+  assert.equal(think.toggle.getAttribute('aria-expanded'), 'true')
+  assert.equal(timers.size, 0)
+
+  // The real host commits a React disclosure update just after click()
+  // returns. Keep aria-expanded=true synchronously, then close on a microtask.
+  think.toggle.onClick = () => {
+    think.clicks += 1
+    Promise.resolve().then(() => think.setExpanded(false))
+  }
+  think.root.setAttribute('data-state', 'ok')
+  await settle()
+  assert.equal(think.clicks, 2, 'the plugin clicks its settled Think row once to collapse it')
+  assert.equal(think.toggle.getAttribute('aria-expanded'), 'false')
+  assert.equal(timers.size, 1, 'observing the deferred collapse starts a settle hold')
+  assert.equal([...timers.values()][0].ms, 120)
+  assert.equal(scroller.listeners.get('scrollend')?.size, 1)
+
+  // The next live step arrives while the host is still settling that close.
+  // It and another append stay collapsed instead of racing a second click;
+  // appending them does not replace the original fallback timer.
+  const next = makeRow({ 'data-tool': 'pwsh', 'data-state': 'running' }, { parent: column })
+  const later = makeRow({ 'data-tool': 'cua', 'data-state': 'running' }, { parent: column })
+  await settle()
+  assert.equal(next.clicks, 0, 'the following running tool is held until the close settles')
+  assert.equal(later.clicks, 0)
+  assert.equal(next.toggle.getAttribute('aria-expanded'), 'false')
+  assert.equal(timers.size, 1, 'streaming rows reuse the post-collapse hold')
+  const postCollapseTimer = [...timers.values()][0]
+
+  // Only this flow's real scrollend releases the hold, expanding each waiting
+  // row once. The cleared fallback callback is inert if invoked late.
+  const stale = postCollapseTimer.run
+  const wrongTarget = new FakeElement('div', {}, document)
+  for (const listener of [...(scroller.listeners.get('scrollend') ?? [])]) {
+    listener({ type: 'scrollend', target: wrongTarget })
+  }
+  await settle()
+  assert.equal(next.clicks, 0, 'an unrelated scrollend cannot release the post-collapse hold')
+  scroller.dispatchEvent('scrollend')
+  await settle()
+  assert.equal(next.clicks, 1)
+  assert.equal(later.clicks, 1)
+  assert.equal(next.toggle.getAttribute('aria-expanded'), 'true')
+  assert.equal(later.toggle.getAttribute('aria-expanded'), 'true')
+  assert.equal(timers.size, 0, 'scrollend clears the fallback timer')
+  assert.equal(scroller.listeners.get('scrollend')?.size, 0, 'scrollend releases the one-shot listener')
+  stale()
+  await settle()
+  assert.equal(next.clicks, 1)
+  assert.equal(later.clicks, 1)
+
+  // A second collapse that commits synchronously can happen during a flush
+  // that already queued another running row. That row must be re-queued, not
+  // clicked alongside the close, and must expand after the next scrollend.
+  next.root.setAttribute('data-state', 'ok')
+  const third = makeRow({ 'data-tool': 'read', 'data-state': 'running' }, { parent: column })
+  await settle()
+  assert.equal(next.clicks, 2, 'the synchronous closing click still runs')
+  assert.equal(next.toggle.getAttribute('aria-expanded'), 'false')
+  assert.equal(third.clicks, 0, 'a running row already queued behind the synchronous close waits for the hold')
+  assert.equal(third.toggle.getAttribute('aria-expanded'), 'false')
+  assert.equal(timers.size, 1)
+  scroller.dispatchEvent('scrollend')
+  await settle()
+  assert.equal(third.clicks, 1, 'the re-queued row expands once after its scroller settles')
+  assert.equal(third.toggle.getAttribute('aria-expanded'), 'true')
+  assert.equal(timers.size, 0)
+  runtime.dispose()
+})
+
 /** [start, end] offsets of one `const NAME = { ... }` object literal. */
 function blockRange(text, marker) {
   const start = text.indexOf(marker)

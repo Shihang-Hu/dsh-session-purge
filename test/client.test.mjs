@@ -2271,6 +2271,79 @@ test('auto-disclosure holds the first rows that open an already mounted loading 
   runtime.dispose()
 })
 
+test('auto-disclosure restarts the fallback wait when the first rows arrive inside an empty view\'s initial hold', async () => {
+  const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
+  const { document, makeRow, FakeElement, FakeMutationObserver } = makeFakeDom()
+  const settle = async () => { for (let i = 0; i < 12; i++) await Promise.resolve() }
+  const timers = new Map()
+  let nextTimer = 1
+  const runtime = createAutoDisclosureRuntime({
+    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => 550000,
+    defer: (run) => queueMicrotask(run),
+    setTimeout: (run, ms) => { const id = nextTimer++; timers.set(id, { run, ms }); return id },
+    clearTimeout: (id) => { timers.delete(id) },
+  })
+  await settle()
+
+  // The empty loading column starts its mount fallback immediately.
+  const scroller = new FakeElement('div', { 'data-conversation-scroll': '' }, document)
+  const column = new FakeElement('div', { 'data-chat-flow': '' }, document)
+  const loading = new FakeElement('div', {}, document)
+  column.append(loading)
+  scroller.append(column)
+  document.body.append(scroller)
+  await settle()
+  assert.equal(timers.size, 1)
+  const [[emptyTimerId, emptyTimer]] = [...timers.entries()]
+  assert.equal(emptyTimer.ms, 120)
+  // Non-row loading updates neither count as first rows nor reset the wait.
+  column.append(new FakeElement('span', {}, document))
+  await settle()
+  assert.equal(timers.size, 1)
+  assert.equal(timers.has(emptyTimerId), true)
+
+  // History opens inside the same column before that timer expires. Its
+  // restore window starts now, so the remaining fraction of the empty view's
+  // original wait is not enough.
+  column.removeChild(loading)
+  const running = makeRow({ 'data-variant': 'think', 'data-state': 'running' }, { parent: column })
+  await settle()
+  assert.equal(running.clicks, 0, 'the first rows wait for a fresh fallback')
+  // Let the original timer become due. It belongs to the empty view and must
+  // be stale after the first rows arrived.
+  emptyTimer.run()
+  await settle()
+  assert.equal(running.clicks, 0, 'the original empty-view timer cannot release the refreshed hold')
+  assert.equal(running.toggle.getAttribute('aria-expanded'), 'false')
+  assert.equal(timers.size, 1, 'only the refreshed fallback remains scheduled')
+  assert.equal(timers.has(emptyTimerId), false, 'starting the new hold cancels the old timer')
+  const refreshed = [...timers.values()][0]
+  assert.notEqual(refreshed, emptyTimer)
+  assert.equal(refreshed.ms, 120)
+  assert.equal(scroller.listeners.get('scrollend')?.size, 1, 'the refreshed hold has one scroller listener')
+
+  // Ordinary streaming rows reuse the refreshed wait; they do not push its
+  // deadline out on every append. The old callback stays inert if called.
+  const streaming = makeRow({ 'data-tool': 'cua', 'data-state': 'running' }, { parent: column })
+  await settle()
+  assert.equal(streaming.clicks, 0)
+  assert.equal(timers.size, 1)
+  assert.equal([...timers.values()][0], refreshed, 'a streaming append keeps the refreshed timer')
+  emptyTimer.run()
+  await settle()
+  assert.equal(running.clicks, 0)
+  assert.equal(streaming.clicks, 0)
+
+  refreshed.run()
+  await settle()
+  assert.equal(running.clicks, 1)
+  assert.equal(streaming.clicks, 1)
+  assert.equal(running.toggle.getAttribute('aria-expanded'), 'true')
+  assert.equal(streaming.toggle.getAttribute('aria-expanded'), 'true')
+  assert.equal(timers.size, 0)
+  runtime.dispose()
+})
+
 /** [start, end] offsets of one `const NAME = { ... }` object literal. */
 function blockRange(text, marker) {
   const start = text.indexOf(marker)

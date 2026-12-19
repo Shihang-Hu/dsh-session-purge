@@ -1,6 +1,6 @@
 {
   "name": "dsh-session-purge",
-  "version": "0.5.41",
+  "version": "0.5.42",
   "description": "DeepSeek Harness maintenance plugin: permanently purge a session (disk log, projection cache, workspace accounting, temp tool outputs, subagent cascade) or redact secrets inside its zstd log in place with the frame layout preserved; plus batch deletion of every archived session (independent of the current search/filter), a Conversation display switch at the bottom of the Session cleanup panel that auto-expands running reasoning, tool calls and live step groups and auto-collapses only the rows and groups it expanded (manual actions win; on by default), and copyable console instructions for resetting the page UI layout. Entry: Settings panel (session cleanup, grouped by workspace; the conversation display switch is at the bottom of that panel).",
   "type": "module",
   "license": "MIT",

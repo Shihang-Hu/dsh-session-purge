@@ -77,34 +77,28 @@ TEMP/dsh-{subprocess,spill,acl-skill,shell,workspace-changes}-*  工具输出临
 - 活性只按 PID：记录的 PID 存活则锁即使很老也不可回收。PID 已死或无有效 PID（损坏/缺字段/无 token）的锁，后者需文件年龄超过 5 秒新鲜窗才可回收。
 - 回收用按观察到的陈旧代隔离的 guard：有效锁 key 为 `token:<token>`，否则为原字节 SHA-256；guard 文件 `<lock>.reclaim/<key>.<epoch>.guard`，先写唯一临时 JSON 再 `link` 原子发布。并发回收同一代只有一个 epoch 赢家；活 guard 的 owner 仍存活时返回可重试 409，死 owner 的 guard 可被更高 epoch 接管，无法读取/冲突的 guard 返回 503。赢家进入后重新读锁并确认仍是观察到的陈旧代，才 `rm` 旧锁并以 `wx` 建新锁；迟到者绝不删除新锁。成功后清理该 key 的 guard 并尝试删空目录。硬链接不可用/损坏 guard 不能自动回收，需人工处理；PID 复用会保守阻止回收。
 
-## 对话显示：自动展开与折叠
+## 对话显示：只自动展开
 
-### 候选与决策
+### 候选与动作
 
-- 仅候选：`[data-variant="think"][data-state]` 的可折叠 Think 行；以及非平铺步骤分组 `[data-step-process]:not([data-group-expanded-mode])` 内 `button[data-process-activity][aria-expanded]`。任何带 `data-tool`、`data-sample`、`data-program-call` 的节点（包括人造重叠 Think/分组）在收集、读取和手动接管前都被拒绝；平铺组、历史/不可折叠行、其它工具或命令状态行不处理。
-- Think 的 `data-state`：`preparing`/`running` 活跃，`ok`/`error`/`stopped` 已结算。分组用头部控件内是否有 `[data-shimmer]` 映射为活跃/已结算。控件 `aria-expanded` 必须严格 `'true'`/`'false'`；控制形状不符即释放归属。
-- 活跃 + 收起 → `expand`；已结算 + 展开且 `owned:true` → `collapse`；其他 null。1 秒内同动作不重试，`attempts ≥3` 不再派发。只有实际 `click()` 成功返回计数（不抛错且控件非 disabled）；点击确认展开后重置计数，让后续折叠有独立预算。第三次后仍未确认即把节点加入弱引用 `exhausted` 并移除 `tracked`，此后该元素不再自动点击或取得归属，直到销毁/元素回收。
+- 仅两类候选：`[data-variant="think"][data-state]` 的可折叠 Think 行，以及非平铺 `[data-step-process]:not([data-group-expanded-mode])` 内 `button[data-process-activity][aria-expanded]`。任何带 `data-tool`、`data-sample`、`data-program-call` 的节点（含人造重叠 Think/分组）在收集、读取、手动接管前都被拒绝；历史/不可折叠行、平铺组、其它工具或命令行不处理。
+- Think 的 `data-state`：`preparing`/`running` 为活跃，`ok`/`error`/`stopped` 为已结算；分组按头部控件内是否有 `[data-shimmer]` 区分活跃/已结算。控件 `aria-expanded` 必须严格为 `'true'`/`'false'`，形状不符即释放。
+- 活跃 + 折叠 → `expand`；活跃 + 已展开、已结算、已接管或未知状态均不动作。1 秒内不重复派发（`lastAttemptAt` 间隔严格小于 1000 ms 时拒绝），`attempts ≥ 3` 不再派发。
+- **只展开，永不收起**：插件从不派发 `collapse`，没有归属阶段、整轮结束重排或折叠后冷却，不读取 `ui-chat`/`configForms` 偏好，也不依赖 `[data-chat-running]`。已结算行保持展开，何时最终收起由原生宿主按其工作步骤设置决定；插件不会抢回已被宿主收起的已结算行。运行中因此不会因插件折叠触发原生 `keepAboveClosing` 留白。
 
-### 所有权与宿主提交
+### 跟踪、确认与释放
 
-运行时用 `WeakSet readerOwned` 记录手动接管，`WeakSet exhausted` 记录耗尽，两个都不强引用 DOM。`tracked: Map<row, entry>` 仅保存当前可能需要后续动作的元素：
+- `tracked: Map<row, entry>` 仅保存等待宿主确认的展开请求，`entry = { attempts, lastAttemptAt }`。只有实际派发（控件非 disabled 且 `control.click()` 调用本身未同步抛错）才计数；控件形状不符在派发前就被拒绝。真实浏览器中宿主事件处理器的异常由全局错误机制单独报告，不会从 `click()` 向外传播，因此仍计为已派发；`click()` 调用本身同步抛错则回滚预算。
+- 派发后同步提交 `aria-expanded=true` 立即确认并删除条目；异步/迟到提交在下一批确认并删除。若仍为 false，条目保留，后续 DOM 变更可按节流重试；第三次仍未确认即加入弱引用 `exhausted` 并删除。只要之后（即使已过第三次）读到合法 `aria-expanded=true`，确认仍有效并清除 `exhausted` 与跟踪项；仍未确认的耗尽元素不再自动点击，直到实例销毁或元素被回收。
+- 已确认或已展开的条目不再保留；若宿主之后在一个仍活跃的行上又将其折叠，下次读取视为全新请求，重新获得 3 次预算。活跃行若变为已结算/形状不符，立即删除条目，不再点击；非法 `aria-expanded` 也不会解除耗尽记忆。
+- `WeakSet readerOwned` 记录读者手动接管；`WeakSet exhausted` 记录耗尽，均不强引用 DOM。节点移除（含整棵包装）、失格、工具标记、手动接管与 `dispose()` 均释放 `tracked`/`pending`。关闭开关清空待处理展开请求与尝试计数，但被动监听继续记录手动选择，`readerOwned` 与耗尽弱记忆保留到销毁；重新开启只扫描当前挂载的活跃折叠候选。`dispose()` 移除监听、断开观察器并重置全部状态。
 
-```
-entry = { owned, awaitingExpand, attempts, lastAction, lastAttemptAt }
-```
+### 触发与交互
 
-- 派发 expand 时 `awaitingExpand=true`；下一次读取若 `aria-expanded=true`，转为 `owned=true`、`attempts=0`；若宿主同步/迟到提交为 false，则保留等待（消耗尝试预算）。`owned` 的项在读取到 `aria-expanded=false` 时立即删除条目，视作宿主折叠/重置或我们折叠已提交。
-- 派发 collapse 时保留 `owned`；同步或迟到提交 `aria-expanded=false` 后删除。第三次发出后仍未看到提交则进入 `exhausted` 并删除，不再重试。
-- 行/控件失格、`readerOwned`、节点移出 DOM（含整棵包装移除）、插件 `dispose` 均释放条目。`stop`/关闭开关会清空全部 `tracked` 和 `pending`，不再保留关闭前的归属；被动监听仍持续记录手动/IME 状态。
-
-### 触发、门控与交互
-
-- `MutationObserver` 监听子树 childList 及属性 `data-state`、`data-expanded`、`aria-expanded`、`data-shimmer`、`data-group-expanded-mode`、`data-chat-running`、`data-variant`、`data-tool`、`data-sample`、`data-program-call`。增删节点、属性变化及被跟踪节点自身变化进入 `pending`，合并到一个微任务评估整批候选；原生策略变为允许时 `refresh()` 重排 `tracked`。无 `requestAnimationFrame`、轮询/冷却计时器、`scrollend` 或滚动位置读写；仅 IME 收尾使用一次宏任务。
-- 整轮标记 `[data-chat-running="true"]`（含 `data-holding`）存在时任何折叠点击都被跳过，归属保留；`MutationObserver` 记录上一次状态，只在真→假转换时把所有 `tracked.keys()` 重新入队。旧宿主完全没有标记时按无运行期门控的旧行为在结算后折叠。该查询作用于整个运行时根节点，多聊天视图并存时属全局门控。
-- 折叠前读取可选原生门控 `env.collapseAllowed()` 严格为 `true` 才行动。`startAutoDisclosure` 经 `autoDisclosureNativeGate(configForms)` 创建：`configForms` 缺失/null 或 `get('ui-chat')` 返回 null → `null` 表示旧宿主兼容、允许折叠；传入假值/畸形服务、getter 抛错、无 `getSnapshot` 等 → 恒拒绝。初始及每次原生订阅通知时读取快照：仅 `status==='ready'` 或 `'unavailable'` 可取 `value`；其它/抛错/畸形一律暂时 `false` 直到有效快照恢复。`autoDisclosureNativePolicy`：Desktop 缺省 `standard`、Web 缺省 `detailed`，`compact/standard/detailed/verbose` 原样，旧 `normal/expanded` 按 `detailed`；`collapseTiming` 仅认 `completion`/`next-input`，非法按 `completion`。仅 mode 非 `verbose` 且 timing 为 `completion` 时允许折叠。多个监听者共享一次原生 `subscribe`，仅有效权限变化时逐一通知（无监听时退订）；`runtime.refresh()` 只重排 `tracked`。原生设置界面先优化本地显示，共享表单在 Host 接受后更新，因此接受前可能按旧快照动作。
-- 手动接管：捕获文档冒泡阶段的 `click` 与 `keydown`（`Enter`/`Space`）。目标必须位于候选自己的 disclosure header/row 或 `button[data-process-activity]`，且目标等于或包含于该候选实际控件；正文链接、附件、`stopPropagation` 的内部动作不算。命中则加入粘性 `readerOwned` 并释放条目。`autoClicking` 标志确保插件自己的合成点击不被当手动。
-- 焦点：普通 Think 控件不预聚焦；点击任意控件后若活动焦点被宿主移动，立即尽量恢复先前焦点（`preventScroll`），无可恢复焦点则 blur。点击步骤组头前另以 `preventScroll` 预聚焦该按钮，使宿主 `onClick` 内的 `focus()` 不再滚动；恢复逻辑在 `finally`，宿主 handler 抛错也执行。正文已有键盘焦点时跳过折叠并释放归属。
-- IME：`compositionstart` 置组合中，期间所有自动点击（及焦点移动）延后。`compositionend` 后仍保持调度阻塞，并用 `setTimeout(run, 0)` 一次性宏任务收尾，确保宿主/编辑器自身的 `compositionend` 处理结束后才重扫；浏览器可能在监听器之间执行微任务检查点，不能仅靠微任务。递增的组合代次令新组合、关闭/重新启用或销毁前埋下的旧任务失效。开关关闭期间的组合与手动状态由常驻被动监听记录。`dispose` 移除监听、断开观察器并清空全部状态。
+- `MutationObserver` 监听子树 childList 及属性 `data-state`、`data-expanded`、`aria-expanded`、`data-shimmer`、`data-group-expanded-mode`、`data-variant`、`data-tool`、`data-sample`、`data-program-call`。新增节点、被跟踪节点自身属性变化及其所在候选节点变化进入 `pending`，多个变更合并到一个微任务评估；同批活跃组头与组内 Think 行可一并展开。不写 `scrollTop`，没有滚动事件监听、`requestAnimationFrame` 轮询、冷却计时器、布局屏障或全局串行门禁。
+- 手动接管：文档冒泡阶段的 `click` 与 `keydown`（`Enter`/`Space`/`Spacebar`），目标须位于候选自己的 disclosure header/row 或 `button[data-process-activity]`，且等于或包含于该候选实际控件；正文链接、附件、内部阻止冒泡的按钮、无关点击与空白处点击不算。命中后加入粘性 `readerOwned` 并释放跟踪。`autoClicking` 标志确保插件自己的合成点击不算手动。
+- 焦点：普通 Think 控件不预聚焦；点击步骤组头前以 `focus({preventScroll:true})` 预聚焦该按钮，使宿主 `onClick` 内无条件 `focus()` 不再滚动。任何自动点击若移动了原阅读焦点，或宿主 handler 抛错，都在 `finally` 中以 `preventScroll` 恢复原焦点；无有效原件时 blur。
+- IME：捕获 `compositionstart`/`compositionend`。组合期间阻塞所有自动点击及焦点移动；结束后仍保持阻塞，浏览器中用一次性 `setTimeout(run, 0)` 宏任务重扫（无定时器环境依次回退微任务/同步），确保宿主/编辑器自己的 `compositionend` 处理先完成，避免在监听器之间的微任务检查点抢跑。递增代次使新组合、关闭/重开或销毁前的旧任务失效。
 
 ## 目录与接口
 

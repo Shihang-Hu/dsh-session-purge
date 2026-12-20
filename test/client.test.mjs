@@ -109,7 +109,7 @@ test('the bundle registers the plugin contract under the expected id', () => {
   assert.equal(entry.id, 'dsh-session-purge')
   assert.equal(typeof entry.factory, 'function')
   assert.equal(typeof plugin.apply, 'function')
-  assert.deepEqual(plugin.inject, ['slots', 'locale'], 'configForms stays optional so an older host can still load the panel')
+  assert.deepEqual(plugin.inject, ['slots', 'locale'], 'the client needs only UI slots and locale')
   assert.equal(typeof plugin.__internals, 'object')
 })
 
@@ -711,8 +711,8 @@ test('the panel follows the interface language for copy and summaries', () => {
     'Auto-expand reasoning and step groups while running',
   )
   assert.equal(
-    en.tr('运行中的思考行和活跃步骤分组会自动展开；结束后是否自动收起，取决于原生工作步骤相关设置。手动操作优先，工具调用不参与。'),
-    'Running reasoning rows and active step groups expand automatically. Whether they collapse after finishing depends on the native work-details settings. Manual actions win; tool calls are not included.',
+    en.tr('运行中的思考行和活跃步骤分组会自动展开；收起由原生界面决定。手动操作优先，工具调用不参与。'),
+    'Running reasoning rows and active step groups expand automatically. Collapsing is left to the native interface. Manual actions win; tool calls are not included.',
   )
 
   assert.equal(zh.deleteSummary('s1', { existed: false }), '会话 s1 原本已不存在，未做改动')
@@ -731,29 +731,25 @@ test('the panel follows the interface language for copy and summaries', () => {
   assert.equal(zh.DYN.zh.rowDetail('s1', null), 'id：s1')
 })
 
-test('auto disclosure chooses expansion or owned collapse with throttled, capped retries', () => {
+test('auto disclosure only expands active collapsed candidates with throttled, capped retries', () => {
   const { autoDisclosureAction } = loadBundle().plugin.__internals
   const at = (patch) => autoDisclosureAction({
-    state: 'running', expanded: false, owned: false,
-    attempts: 0, lastAction: null, lastAttemptAt: -Infinity, now: 5000,
+    state: 'running', expanded: false,
+    attempts: 0, lastAttemptAt: -Infinity, now: 5000,
     ...patch,
   })
 
-  // Running + collapsed expands, regardless of prior ownership.
+  // Active + collapsed expands; an already open or settled row is left alone.
   assert.equal(at({}), 'expand')
   assert.equal(at({ state: 'preparing' }), 'expand')
-  assert.equal(at({ owned: true }), 'expand')
   assert.equal(at({ expanded: true }), null, 'an already open running row is left alone')
-
-  // Settled rows collapse only when this plugin owns the open row.
   for (const state of ['ok', 'error', 'stopped']) {
-    assert.equal(
-      at({ state, expanded: true, owned: true, lastAction: 'expand', lastAttemptAt: 4800 }),
-      'collapse', `${state} clears instantly after its expand with no same-action throttle`,
-    )
+    assert.equal(at({ state }), null, `${state} never expands`)
+    assert.equal(at({ state, expanded: true }), null, `${state} is never collapsed by the plugin`)
   }
-  assert.equal(at({ state: 'ok', expanded: true }), null, 'a settled row this plugin never expanded is history')
-  assert.equal(at({ state: 'ok', expanded: false, owned: true }), null)
+  // Obsolete ownership or action fields cannot revive collapsing.
+  assert.equal(at({ owned: true, lastAction: 'collapse' }), 'expand')
+  assert.equal(at({ state: 'ok', expanded: true, owned: true, lastAction: 'expand' }), null)
 
   // Unknown state, malformed expanded and unusable attempt counts never act.
   assert.equal(at({ state: 'mystery' }), null)
@@ -763,21 +759,10 @@ test('auto disclosure chooses expansion or owned collapse with throttled, capped
   for (const attempts of [3, 4, -1, NaN, 'many']) assert.equal(at({ attempts }), null)
   assert.equal(at({ attempts: 2 }), 'expand', 'the third attempt is still allowed')
 
-  // Only same-action retries are throttled; switching from expand to collapse is not.
-  assert.equal(at({ lastAction: 'expand', lastAttemptAt: 4800 }), null, 'expand is not retried within 1 s')
-  assert.equal(at({ lastAction: 'expand', lastAttemptAt: 3999 }), 'expand', 'one second later a retry is allowed')
-  assert.equal(
-    at({ state: 'ok', expanded: true, owned: true, lastAction: 'expand', lastAttemptAt: 4800 }),
-    'collapse', 'collapse right after expand is not a retry',
-  )
-  assert.equal(
-    at({ state: 'ok', expanded: true, owned: true, lastAction: 'collapse', lastAttemptAt: 4800 }),
-    null, 'collapse retries are spaced too',
-  )
-  assert.equal(
-    at({ state: 'ok', expanded: true, owned: true, lastAction: 'collapse', lastAttemptAt: 4000 }),
-    'collapse', 'the throttle boundary is inclusive',
-  )
+  assert.equal(at({ lastAttemptAt: 4800 }), null, 'expand is not retried within 1 s')
+  assert.equal(at({ lastAttemptAt: 4000 }), 'expand', 'the one-second boundary is inclusive')
+  assert.equal(at({ lastAttemptAt: 3999 }), 'expand', 'later retries are allowed')
+  assert.equal(autoDisclosureAction({ state: 'running', expanded: false, attempts: 0, lastAttemptAt: 4200, now: 5000, minIntervalMs: 500 }), 'expand')
 })
 
 test('the auto-disclosure preference defaults on and stores only 1/0 under its own key', () => {
@@ -1187,1710 +1172,522 @@ function makeFakeDom() {
   return { document, makeRow, makeGroup, FakeElement, FakeMutationObserver }
 }
 
-test('native ui-chat policy follows DSH defaults and permits auto-collapse everywhere except verbose or next-input', () => {
-  const { autoDisclosureNativePolicy } = loadBundle({ hasDocument: false }).plugin.__internals
+/** Drain the runtime's microtask-only scheduling. */
+async function flushMicrotasks() {
+  for (let i = 0; i < 240; i++) await Promise.resolve()
+}
 
-  assert.deepEqual(autoDisclosureNativePolicy(undefined, false), {
-    mode: 'detailed', collapseTiming: 'completion', collapseAllowed: true,
-  }, 'Web defaults to detailed')
-  assert.deepEqual(autoDisclosureNativePolicy(undefined, true), {
-    mode: 'standard', collapseTiming: 'completion', collapseAllowed: true,
-  }, 'Desktop defaults to standard')
-
-  for (const desktop of [false, true]) {
-    for (const mode of ['compact', 'standard', 'detailed']) {
-      assert.deepEqual(
-        autoDisclosureNativePolicy({ transcriptView: mode }, desktop),
-        { mode, collapseTiming: 'completion', collapseAllowed: true },
-        `${mode} keeps the plugin collapse behavior`,
-      )
-    }
-    assert.deepEqual(
-      autoDisclosureNativePolicy({ transcriptView: 'verbose', collapseTiming: 'completion' }, desktop),
-      { mode: 'verbose', collapseTiming: 'completion', collapseAllowed: false },
-      'verbose never lets the plugin pre-emptively close reasoned content',
-    )
-  }
-
-  for (const legacy of ['normal', 'expanded']) {
-    assert.deepEqual(autoDisclosureNativePolicy({ transcriptView: legacy }, true), {
-      mode: 'detailed', collapseTiming: 'completion', collapseAllowed: true,
-    }, `${legacy} is read as detailed like TranscriptViewPolicy`)
-  }
-  assert.equal(autoDisclosureNativePolicy({ transcriptView: 'future-mode' }, true).mode, 'standard')
-  assert.equal(autoDisclosureNativePolicy({ transcriptView: 'future-mode' }, false).mode, 'detailed')
-  assert.equal(autoDisclosureNativePolicy({ transcriptView: 'future-mode' }, true).collapseAllowed, true)
-  assert.equal(autoDisclosureNativePolicy({ transcriptView: 'verbose', collapseTiming: 'next-input' }, true).collapseAllowed, false)
-  for (const mode of ['compact', 'standard', 'detailed', 'verbose']) {
-    assert.equal(
-      autoDisclosureNativePolicy({ transcriptView: mode, collapseTiming: 'next-input' }, true).collapseAllowed,
-      false,
-      `next-input suppresses plugin collapse in ${mode}`,
-    )
-  }
-  assert.deepEqual(autoDisclosureNativePolicy({ collapseTiming: 'future-timing' }, true), {
-    mode: 'standard', collapseTiming: 'completion', collapseAllowed: true,
-  })
-  for (const malformed of [null, [], 'verbose', 42]) {
-    assert.deepEqual(autoDisclosureNativePolicy(malformed, true), {
-      mode: 'standard', collapseTiming: 'completion', collapseAllowed: true,
-    })
-  }
-})
-
-test('the native preference gate waits while loading, follows accepted snapshots and fails closed on a broken form', () => {
-  const { autoDisclosureNativeGate } = loadBundle({ hasDocument: false }).plugin.__internals
-  let snapshot = { status: 'loading', value: undefined }
-  const listeners = new Set()
-  const form = {
-    getSnapshot: () => snapshot,
-    subscribe: (listener) => {
-      listeners.add(listener)
-      return () => listeners.delete(listener)
-    },
-  }
-  const namespaces = []
-  const gate = autoDisclosureNativeGate({ get: (namespace) => { namespaces.push(namespace); return form } })
-  assert.deepEqual(namespaces, ['ui-chat'])
-  assert.equal(gate.collapseAllowed(), false, 'unknown policy while loading never causes premature collapse')
-  let notifications = 0
-  const unsubscribe = gate.subscribe(() => { notifications += 1 })
-  assert.equal(notifications, 0, 'subscribing does not announce an unchanged loading state')
-  const emit = (next) => {
-    snapshot = next
-    for (const listener of [...listeners]) listener()
-  }
-  emit({ status: 'ready', value: { transcriptView: 'verbose', collapseTiming: 'completion' } })
-  assert.equal(notifications, 0, 'loading→ready with collapse still forbidden is not an effective change')
-  assert.equal(gate.collapseAllowed(), false)
-  emit({ status: 'ready', value: { transcriptView: 'detailed', collapseTiming: 'next-input' } })
-  assert.equal(notifications, 0, 'switching between two suppressing policies does not rescan')
-  assert.equal(gate.collapseAllowed(), false)
-  emit({ status: 'ready', value: { transcriptView: 'detailed', collapseTiming: 'completion' } })
-  assert.equal(notifications, 1, 'the first permissive snapshot notifies the runtime')
-  assert.equal(gate.collapseAllowed(), true)
-  emit({ status: 'ready', value: { transcriptView: 'compact', collapseTiming: 'completion' } })
-  assert.equal(notifications, 1, 'a different permissive mode keeps the same effective permission')
-  assert.equal(gate.collapseAllowed(), true)
-  emit({ status: 'unavailable', value: { transcriptView: 'verbose', collapseTiming: 'completion' } })
-  assert.equal(notifications, 2, 'losing permission notifies once')
-  assert.equal(gate.collapseAllowed(), false, 'an unavailable form keeps its last accepted restrictive value')
-  emit({ status: 'unavailable', value: undefined })
-  assert.equal(notifications, 3, 'falling back to permissive defaults notifies once')
-  assert.equal(gate.collapseAllowed(), true, 'an unavailable form with no accepted value falls back to platform defaults')
-  unsubscribe()
-  assert.equal(listeners.size, 0)
-  emit({ status: 'ready', value: { transcriptView: 'verbose', collapseTiming: 'completion' } })
-  assert.equal(notifications, 3, 'an unsubscribed listener is not notified')
-
-  assert.equal(autoDisclosureNativeGate(null), null)
-  assert.equal(autoDisclosureNativeGate(undefined), null)
-  assert.equal(autoDisclosureNativeGate({ get: () => null }), null)
-  const rejected = autoDisclosureNativeGate({ get() { throw new Error('not ready') } })
-  assert.equal(rejected.collapseAllowed(), false, 'a service that cannot return the form never collapses')
-  const malformed = autoDisclosureNativeGate({ get: () => ({}) })
-  assert.equal(malformed.collapseAllowed(), false, 'a form without getSnapshot fails closed instead of allowing collapse')
-  assert.equal(typeof malformed.subscribe(() => {}), 'function')
-  assert.equal(autoDisclosureNativeGate({}).collapseAllowed(), false, 'a present service with no getter never collapses')
-  const broken = autoDisclosureNativeGate({
-    get: () => ({ getSnapshot() { throw new Error('broken mirror') }, subscribe: () => () => {} }),
-  })
-  assert.equal(broken.collapseAllowed(), false)
-})
-
-test('the native preference gate fails closed on malformed snapshots and recovers on valid updates', () => {
-  const { autoDisclosureNativeGate } = loadBundle({ hasDocument: false }).plugin.__internals
-  let snapshot = null
-  const listeners = new Set()
-  let unsubscribed = 0
-  const gate = autoDisclosureNativeGate({
-    get: () => ({
-      getSnapshot: () => snapshot,
-      subscribe(listener) {
-        listeners.add(listener)
-        return () => { listeners.delete(listener); unsubscribed += 1 }
-      },
-    }),
-  })
-  let notifications = 0
-  const unsubscribe = gate.subscribe(() => { notifications += 1 })
-  assert.equal(listeners.size, 1)
-  for (const malformed of [null, undefined, {}, 'ready', { status: 'unknown', value: { transcriptView: 'detailed', collapseTiming: 'completion' } }]) {
-    snapshot = malformed
-    for (const listener of [...listeners]) listener()
-    assert.equal(gate.collapseAllowed(), false, `malformed snapshot must not permit collapse: ${JSON.stringify(malformed)}`)
-  }
-  assert.equal(notifications, 0, 'staying fail-closed emits no spurious permission change')
-  snapshot = { status: 'ready', value: { transcriptView: 'standard', collapseTiming: 'completion' } }
-  for (const listener of [...listeners]) listener()
-  assert.equal(gate.collapseAllowed(), true, 'a valid ready snapshot recovers')
-  assert.equal(notifications, 1)
-  snapshot = { status: 'unavailable', value: undefined }
-  for (const listener of [...listeners]) listener()
-  assert.equal(gate.collapseAllowed(), true, 'an unavailable form without an accepted value still uses platform defaults')
-  assert.equal(notifications, 1)
-  unsubscribe()
-  assert.equal(listeners.size, 0)
-  assert.equal(unsubscribed, 1)
-
-  // Structural breakage cannot subscribe; read failures remain fail-closed.
-  let getterCalls = 0
-  const structural = autoDisclosureNativeGate({
-    get: () => ({
-      getSnapshot: () => ({ status: 'ready', value: { transcriptView: 'detailed', collapseTiming: 'completion' } }),
-      subscribe: undefined,
-    }),
-  })
-  assert.equal(structural.collapseAllowed(), true)
-  assert.equal(typeof structural.subscribe(() => { getterCalls += 1 }), 'function')
-  assert.equal(getterCalls, 0)
-  const unavailable = autoDisclosureNativeGate({
-    get: () => ({ getSnapshot: () => ({ get status() { throw new Error('broken snapshot') } }) }),
-  })
-  assert.equal(unavailable.collapseAllowed(), false)
-
-  const hostileService = Object.defineProperty({}, 'get', { get() { throw new Error('hostile getter') } })
-  const hostileForm = Object.defineProperty({}, 'getSnapshot', { get() { throw new Error('hostile getter') } })
-  const hostileSubscribe = Object.defineProperty({
-    getSnapshot: () => ({ status: 'ready', value: { transcriptView: 'detailed', collapseTiming: 'completion' } }),
-  }, 'subscribe', { get() { throw new Error('hostile getter') } })
-  for (const service of [{ get: () => hostileForm }, { get: () => hostileSubscribe }]) {
-    let unsafe
-    assert.doesNotThrow(() => { unsafe = autoDisclosureNativeGate(service) }, 'hostile accessors are caught, not thrown')
-    assert.equal(unsafe.collapseAllowed(), false, 'hostile accessors fail closed')
-    assert.equal(typeof unsafe.subscribe(() => {}), 'function')
-  }
-  assert.doesNotThrow(() => autoDisclosureNativeGate(hostileService))
-  assert.equal(autoDisclosureNativeGate(hostileService).collapseAllowed(), false)
-
-  // Each subscriber owns its own last-seen permission, so a shared form
-  // update reaches every listener rather than only the first one.
-  snapshot = { status: 'loading', value: undefined }
-  const multiListeners = new Set()
-  const multi = autoDisclosureNativeGate({
-    get: () => ({
-      getSnapshot: () => snapshot,
-      subscribe(listener) {
-        multiListeners.add(listener)
-        return () => multiListeners.delete(listener)
-      },
-    }),
-  })
-  let firstNotifications = 0
-  let secondNotifications = 0
-  const firstUnsubscribe = multi.subscribe(() => { firstNotifications += 1 })
-  const secondUnsubscribe = multi.subscribe(() => { secondNotifications += 1 })
-  snapshot = { status: 'ready', value: { transcriptView: 'standard', collapseTiming: 'completion' } }
-  for (const listener of [...multiListeners]) listener()
-  assert.deepEqual([firstNotifications, secondNotifications], [1, 1], 'one permission change notifies every subscriber')
-  snapshot = { status: 'ready', value: { transcriptView: 'verbose', collapseTiming: 'completion' } }
-  for (const listener of [...multiListeners]) listener()
-  assert.deepEqual([firstNotifications, secondNotifications], [2, 2])
-  firstUnsubscribe()
-  secondUnsubscribe()
-  assert.equal(multiListeners.size, 0)
-})
-
-test('the auto-disclosure runtime keeps owned rows and groups open under a suppressing policy, then collapses them after refresh', async () => {
+/** A running expansion runtime over the minimal fake DOM with a controllable clock. */
+function makeRuntime(options = {}) {
+  const dom = makeFakeDom()
   const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
-  const { document, makeRow, makeGroup, FakeElement, FakeMutationObserver } = makeFakeDom()
-  const settle = async () => { for (let i = 0; i < 240; i++) await Promise.resolve() }
-  let allowed = false
-  const think = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
-  const group = makeGroup({ live: true })
-  const inner = makeRow({ 'data-variant': 'think', 'data-state': 'running' }, { parent: group.root })
+  const clock = { now: 10000 }
   const runtime = createAutoDisclosureRuntime({
-    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => 100000,
-    defer: (run) => queueMicrotask(run), collapseAllowed: () => allowed,
-  })
-
-  await settle()
-  assert.equal(think.toggle.getAttribute('aria-expanded'), 'true', 'running Think rows still expand')
-  assert.equal(group.button.getAttribute('aria-expanded'), 'true', 'live groups still expand')
-  assert.equal(inner.toggle.getAttribute('aria-expanded'), 'true', 'running Think rows inside the group still expand')
-  assert.equal(think.clicks, 1)
-  assert.equal(group.clicks, 1)
-  assert.equal(inner.clicks, 1)
-
-  think.root.setAttribute('data-state', 'ok')
-  inner.root.setAttribute('data-state', 'ok')
-  group.setLive(false)
-  await settle()
-  assert.equal(think.toggle.getAttribute('aria-expanded'), 'true', 'settling does not collapse under next-input/verbose')
-  assert.equal(inner.toggle.getAttribute('aria-expanded'), 'true')
-  assert.equal(group.button.getAttribute('aria-expanded'), 'true')
-  assert.deepEqual([think.clicks, inner.clicks, group.clicks], [1, 1, 1], 'no collapse click is dispatched')
-  assert.equal(runtime.trackedCount, 3, 'the plugin retains ownership while folding is deferred')
-  let thinkReads = 0
-  const originalGetAttribute = think.root.getAttribute
-  think.root.getAttribute = function trackedRead(...args) {
-    thinkReads += 1
-    return originalGetAttribute.apply(this, args)
-  }
-  document.body.append(new FakeElement('div', {}, document))
-  await settle()
-  assert.equal(thinkReads, 0, 'unrelated mutations do not re-evaluate every tracked item while collapse is suppressed')
-
-  allowed = true
-  runtime.refresh()
-  await settle()
-  assert.equal(think.toggle.getAttribute('aria-expanded'), 'false')
-  assert.equal(inner.toggle.getAttribute('aria-expanded'), 'false')
-  assert.equal(group.button.getAttribute('aria-expanded'), 'false')
-  assert.deepEqual([think.clicks, inner.clicks, group.clicks], [2, 2, 2], 'allowing collapse again closes only owned items')
-  assert.equal(runtime.trackedCount, 0)
-
-  allowed = false
-  const manual = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
-  await settle()
-  assert.equal(manual.toggle.getAttribute('aria-expanded'), 'true')
-  assert.equal(manual.clicks, 1)
-  manual.toggle.click()
-  await settle()
-  assert.equal(manual.clicks, 2, 'one plugin expand plus the reader manual close')
-  manual.root.setAttribute('data-state', 'ok')
-  allowed = true
-  runtime.refresh()
-  await settle()
-  assert.equal(manual.toggle.getAttribute('aria-expanded'), 'false')
-  assert.equal(manual.clicks, 2, 'manual takeover stays final when collapse becomes allowed again')
-
-  allowed = false
-  const hostReset = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
-  await settle()
-  assert.equal(hostReset.toggle.getAttribute('aria-expanded'), 'true')
-  assert.equal(runtime.trackedCount, 1)
-  hostReset.root.setAttribute('data-state', 'ok')
-  hostReset.setExpanded(false) // the host folds/resets the row on its own schedule
-  await settle()
-  assert.equal(hostReset.clicks, 1, 'a host reset is not a plugin collapse click')
-  assert.equal(hostReset.toggle.getAttribute('aria-expanded'), 'false')
-  assert.equal(runtime.trackedCount, 0, 'a row the host reset releases its ownership even while plugin collapse is suppressed')
-  runtime.dispose()
-})
-
-test('the runtime defers collapses while the native turn is running and folds owned items after it ends', async () => {
-  const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
-  const { document, makeRow, makeGroup, FakeElement, FakeMutationObserver } = makeFakeDom()
-  const settle = async () => { for (let i = 0; i < 240; i++) await Promise.resolve() }
-  const runningStatus = new FakeElement('div', { 'data-chat-running': 'true', 'data-holding': '' }, document)
-  document.body.append(runningStatus)
-  const think = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
-  const group = makeGroup({ live: true })
-  const runtime = createAutoDisclosureRuntime({
-    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => 130000,
+    document: dom.document,
+    MutationObserver: dom.FakeMutationObserver,
+    now: () => clock.now,
     defer: (run) => queueMicrotask(run),
+    ...options,
   })
+  return { ...dom, runtime, clock }
+}
 
-  await settle()
-  assert.equal(think.toggle.getAttribute('aria-expanded'), 'true', 'running Think rows still expand')
-  assert.equal(group.button.getAttribute('aria-expanded'), 'true', 'live groups still expand')
-  think.root.setAttribute('data-state', 'ok')
-  group.setLive(false)
-  await settle()
-  assert.deepEqual([think.clicks, group.clicks], [1, 1], 'a finished item is not collapsed mid-turn')
-  assert.equal(think.toggle.getAttribute('aria-expanded'), 'true', 'fold room is not requested while output is still arriving')
-  assert.equal(group.button.getAttribute('aria-expanded'), 'true')
-  assert.equal(runtime.trackedCount, 2, 'ownership is retained for the turn-end fold')
-
-  const next = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
-  await settle()
-  assert.equal(next.toggle.getAttribute('aria-expanded'), 'true', 'new running rows continue to expand during the turn')
-  assert.equal(next.clicks, 1)
-  next.root.setAttribute('data-state', 'ok')
-  await settle()
-  assert.equal(next.clicks, 1, 'the next item waits for the same turn end')
-  assert.equal(runtime.trackedCount, 3)
-
-  // The host keeps data-chat-running while holding the settled slot, then
-  // unmounts the status through a childList removal when the Turn closes.
-  document.body.removeChild(runningStatus)
-  await settle()
-  assert.deepEqual([think.clicks, group.clicks, next.clicks], [2, 2, 2], 'turn end collapses only plugin-owned items')
-  assert.equal(think.toggle.getAttribute('aria-expanded'), 'false')
-  assert.equal(group.button.getAttribute('aria-expanded'), 'false')
-  assert.equal(next.toggle.getAttribute('aria-expanded'), 'false')
-  assert.equal(runtime.trackedCount, 0)
-  runtime.dispose()
-
-  // An attribute change is also a valid turn-end signal on hosts that clear
-  // the marker in place; the observer must retain data-chat-running in its
-  // attributeFilter for this path to reach the runtime.
-  const second = makeFakeDom()
-  const status = new FakeElement('div', { 'data-chat-running': 'true' }, second.document)
-  second.document.body.append(status)
-  const row = second.makeRow({ 'data-variant': 'think', 'data-state': 'running' })
-  const secondRuntime = createAutoDisclosureRuntime({
-    document: second.document, MutationObserver: second.FakeMutationObserver, enabled: true, now: () => 140000,
-    defer: (run) => queueMicrotask(run),
-  })
-  await settle()
-  row.root.setAttribute('data-state', 'ok')
-  await settle()
-  assert.equal(row.clicks, 1, 'attribute-marked turns defer collapse too')
-  status.removeAttribute('data-chat-running')
-  await settle()
-  assert.equal(row.clicks, 2, 'clearing the native attribute triggers the turn-end fold')
-  assert.equal(row.toggle.getAttribute('aria-expanded'), 'false')
-  secondRuntime.dispose()
-})
-
-test('startAutoDisclosure follows accepted ui-chat preferences live and unsubscribes on dispose', async () => {
-  const { startAutoDisclosure } = loadBundle({ hasDocument: false }).plugin.__internals
-  const { document, makeRow, FakeMutationObserver } = makeFakeDom()
-  const settle = async () => { for (let i = 0; i < 240; i++) await Promise.resolve() }
-  let snapshot = { status: 'loading', value: undefined }
-  const listeners = new Set()
-  const configForms = {
-    get: (namespace) => {
-      assert.equal(namespace, 'ui-chat')
-      return {
-        getSnapshot: () => snapshot,
-        subscribe: (listener) => {
-          listeners.add(listener)
-          return () => listeners.delete(listener)
-        },
-      }
-    },
-  }
-  const emit = (next) => {
-    snapshot = next
-    for (const listener of [...listeners]) listener()
-  }
-  const dispose = startAutoDisclosure({
-    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => 110000,
-    defer: (run) => queueMicrotask(run), configForms,
-  })
-  const first = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
-  await settle()
-  assert.equal(first.toggle.getAttribute('aria-expanded'), 'true', 'expansion works before native preferences arrive')
-  first.root.setAttribute('data-state', 'ok')
-  await settle()
-  assert.equal(first.toggle.getAttribute('aria-expanded'), 'true', 'loading suppresses collapse until policy is known')
-  assert.equal(first.clicks, 1)
-
-  emit({ status: 'ready', value: { transcriptView: 'compact', collapseTiming: 'completion' } })
-  await settle()
-  assert.equal(first.toggle.getAttribute('aria-expanded'), 'false', 'a ready completion policy allows the deferred collapse')
-  assert.equal(first.clicks, 2)
-
-  const second = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
-  await settle()
-  assert.equal(second.toggle.getAttribute('aria-expanded'), 'true')
-  emit({ status: 'ready', value: { transcriptView: 'standard', collapseTiming: 'next-input' } })
-  second.root.setAttribute('data-state', 'ok')
-  await settle()
-  assert.equal(second.toggle.getAttribute('aria-expanded'), 'true', 'switching to next-input keeps the owned row open')
-  assert.equal(second.clicks, 1)
-  emit({ status: 'ready', value: { transcriptView: 'verbose', collapseTiming: 'completion' } })
-  await settle()
-  assert.equal(second.toggle.getAttribute('aria-expanded'), 'true', 'verbose also keeps it open')
-  assert.equal(second.clicks, 1)
-  emit({ status: 'ready', value: { transcriptView: 'detailed', collapseTiming: 'completion' } })
-  await settle()
-  assert.equal(second.toggle.getAttribute('aria-expanded'), 'false', 'a later permissive policy refreshes and collapses it')
-  assert.equal(second.clicks, 2)
-  assert.equal(listeners.size, 1)
-  dispose()
-  assert.equal(listeners.size, 0, 'dispose drops the native ConfigForm subscription')
-  assert.doesNotThrow(() => dispose())
-})
-
-test('startAutoDisclosure fails closed when an optional configForms value is present but malformed', async () => {
-  const { startAutoDisclosure } = loadBundle({ hasDocument: false }).plugin.__internals
-  const settle = async () => { for (let i = 0; i < 240; i++) await Promise.resolve() }
-  for (const configForms of [false, '', 0, {}, { get() { throw new Error('not available') } }]) {
-    const { document, makeRow, FakeMutationObserver } = makeFakeDom()
-    const row = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
-    const dispose = startAutoDisclosure({
-      document, MutationObserver: FakeMutationObserver, enabled: true, now: () => 120000,
-      defer: (run) => queueMicrotask(run), configForms,
-    })
-    await settle()
-    assert.equal(row.toggle.getAttribute('aria-expanded'), 'true', 'expansion still works with a malformed service')
-    row.root.setAttribute('data-state', 'ok')
-    await settle()
-    assert.equal(row.clicks, 1, `a malformed configForms value ${JSON.stringify(configForms)} must not permit auto-collapse`)
-    assert.equal(row.toggle.getAttribute('aria-expanded'), 'true')
-    dispose()
-  }
-})
-
-test('apply obtains configForms and hands it to the auto-disclosure observer for its lifetime', () => {
+test('apply starts the expansion runtime without consulting optional native settings', () => {
   const { plugin } = loadBundle({ hasDocument: false })
-  const listeners = new Set()
-  const configForms = {
-    get: (namespace) => {
-      assert.equal(namespace, 'ui-chat')
-      return {
-        getSnapshot: () => ({ status: 'ready', value: { transcriptView: 'verbose', collapseTiming: 'completion' } }),
-        subscribe: (listener) => {
-          listeners.add(listener)
-          return () => listeners.delete(listener)
-        },
-      }
-    },
-  }
-  const { ctx, effects, requested } = applyContext(makeLocale('zh'), { configForms })
-  plugin.apply(ctx)
-  assert.ok(requested.includes('configForms'))
-  assert.equal(listeners.size, 1)
-  const effect = effects.find((item) => item.label === 'session-purge: auto-disclosure')
-  assert.equal(typeof effect?.dispose, 'function')
-  effect.dispose()
-  assert.equal(listeners.size, 0)
+  const fixture = applyContext(makeLocale('zh'))
+  plugin.apply(fixture.ctx)
+  assert.deepEqual(fixture.requested, ['locale'], 'the client no longer reads configForms or ui-chat settings')
+  assert.equal(fixture.effects.length, 2)
+  assert.equal(fixture.effects[1].label, 'session-purge: auto-disclosure')
+  assert.equal(typeof fixture.effects[1].dispose, 'function')
+  assert.doesNotThrow(() => fixture.effects[1].dispose())
+  assert.doesNotThrow(() => fixture.effects[1].dispose())
+  assert.equal(plugin.__internals.autoDisclosureNativePolicy, undefined)
+  assert.equal(plugin.__internals.autoDisclosureNativeGate, undefined)
 })
 
-test('the auto-disclosure runtime expands running Think rows, collapses only its own and restores focus', async () => {
-  const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
-  const { document, makeRow, FakeElement, FakeMutationObserver } = makeFakeDom()
-  const settle = async () => { for (let i = 0; i < 240; i++) await Promise.resolve() }
-  const clock = 100000
+test('runtime expands active collapsed Think rows once and never closes them', async () => {
+  const { makeRow, runtime } = makeRuntime({ enabled: true })
+  await flushMicrotasks()
 
-  const input = new FakeElement('textarea', {}, document)
-  document.body.append(input)
-  document.activeElement = input
-  // Think rows already on screen before the plugin starts (page load / session
-  // switch). `readerOpened` and `history` are the reader's own choices.
-  const think = makeRow({ 'data-variant': 'think', 'data-state': 'running' }, { focusOnClick: true })
-  const manual = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
-  const readerOpened = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
-  readerOpened.setExpanded(true)
-  const history = makeRow({ 'data-variant': 'think', 'data-state': 'ok' })
-  history.setExpanded(true)
+  const running = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
+  const preparing = makeRow({ 'data-variant': 'think', 'data-state': 'preparing' })
+  const alreadyOpen = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
+  alreadyOpen.setExpanded(true)
+  await flushMicrotasks()
+  assert.equal(running.clicks, 1)
+  assert.equal(preparing.clicks, 1)
+  assert.equal(running.toggle.getAttribute('aria-expanded'), 'true')
+  assert.equal(preparing.toggle.getAttribute('aria-expanded'), 'true')
+  assert.equal(alreadyOpen.clicks, 0, 'natively open rows are left alone')
+  assert.equal(runtime.trackedCount, 0, 'confirmed expansions have nothing left to track')
 
-  const runtime = createAutoDisclosureRuntime({
-    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => clock, defer: (run) => queueMicrotask(run),
-  })
-
-  await settle()
-  assert.equal(think.toggle.getAttribute('aria-expanded'), 'true', 'a running Think row is expanded at startup')
-  assert.equal(think.clicks, 1)
-  assert.equal(think.root.getAttribute('data-expanded'), '', 'the Think root mirrors the expanded state')
-  assert.equal(manual.toggle.getAttribute('aria-expanded'), 'true')
-  assert.equal(manual.clicks, 1)
-  assert.equal(readerOpened.toggle.getAttribute('aria-expanded'), 'true')
-  assert.equal(readerOpened.clicks, 0, 'a running Think row the reader already opened is left alone')
-  assert.equal(history.toggle.getAttribute('aria-expanded'), 'true')
-  assert.equal(history.clicks, 0, 'a finished historical row is never clicked')
-  assert.equal(document.activeElement, input, 'a click that focuses the row does not steal the composer focus')
-
-  // The reader collapses the running manual Think row by hand: no auto collapse later.
-  manual.toggle.click()
-  await settle()
-  assert.equal(manual.toggle.getAttribute('aria-expanded'), 'false')
-  assert.equal(manual.clicks, 2, 'one plugin expand click + one reader click')
-
-  // Everything settles; only untouched Think rows this plugin opened collapse.
-  think.root.setAttribute('data-state', 'ok')
-  manual.root.setAttribute('data-state', 'ok')
-  readerOpened.root.setAttribute('data-state', 'ok')
-  history.root.setAttribute('data-state', 'ok')
-  await settle()
-  assert.equal(think.toggle.getAttribute('aria-expanded'), 'false')
-  assert.equal(think.root.getAttribute('data-expanded'), null)
-  assert.equal(think.clicks, 2, 'one expand + one collapse click for the untouched Think row')
-  assert.equal(manual.toggle.getAttribute('aria-expanded'), 'false')
-  assert.equal(manual.clicks, 2, 'the manually touched Think row is not clicked again by the plugin')
-  assert.equal(readerOpened.toggle.getAttribute('aria-expanded'), 'true', 'a reader-opened Think row stays open after settling')
-  assert.equal(readerOpened.clicks, 0, 'the plugin never collapses a Think row it did not open')
-  assert.equal(history.toggle.getAttribute('aria-expanded'), 'true')
-  assert.equal(history.clicks, 0)
-  assert.equal(document.activeElement, input)
-
-  // Later state noise on settled rows never produces another click.
-  think.root.setAttribute('data-state', 'error')
-  think.root.setAttribute('data-state', 'ok')
-  await settle()
-  assert.equal(think.clicks, 2)
-
-  // A row mounted while the observer is live is picked up from the added node.
-  const held = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
-  await settle()
-  assert.equal(held.toggle.getAttribute('aria-expanded'), 'true', 'a newly mounted running row is expanded')
-  assert.equal(held.clicks, 1)
-
-  // A header accessory outside the Think row's own control is not a takeover:
-  // the click does not toggle the host row, so automatic ownership survives.
-  const withAccessory = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
-  await settle()
-  assert.equal(withAccessory.clicks, 1)
-  const headerAccessory = new FakeElement('button', {}, document)
-  let accessoryClicks = 0
-  headerAccessory.onClick = () => { accessoryClicks += 1 }
-  withAccessory.header.append(headerAccessory)
-  headerAccessory.click()
-  await settle()
-  assert.equal(accessoryClicks, 1)
-  assert.equal(withAccessory.toggle.getAttribute('aria-expanded'), 'true')
-  withAccessory.root.setAttribute('data-state', 'ok')
-  await settle()
-  assert.equal(withAccessory.toggle.getAttribute('aria-expanded'), 'false', 'an accessory click does not stop the owned collapse')
-  assert.equal(withAccessory.clicks, 2)
-
-  // A nested action inside the control that stops propagation never reaches the
-  // document takeover listener: the untouched plugin ownership still collapses.
-  const withNestedAction = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
-  await settle()
-  assert.equal(withNestedAction.clicks, 1)
-  const nestedAction = new FakeElement('button', {}, document)
-  let nestedClicks = 0
-  nestedAction.onClick = (event) => { event.stopPropagation(); nestedClicks += 1 }
-  withNestedAction.toggle.append(nestedAction)
-  nestedAction.click()
-  await settle()
-  assert.equal(nestedClicks, 1)
-  assert.equal(withNestedAction.toggle.getAttribute('aria-expanded'), 'true')
-  withNestedAction.root.setAttribute('data-state', 'ok')
-  await settle()
-  assert.equal(withNestedAction.toggle.getAttribute('aria-expanded'), 'false', 'a stopped nested action does not take the Think row over')
-  assert.equal(withNestedAction.clicks, 2)
-
-  // Clicking inside the open content (outside the header) is not a takeover either.
-  const contentClicked = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
-  await settle()
-  assert.equal(contentClicked.clicks, 1)
-  const contentButton = new FakeElement('button', {}, document)
-  contentClicked.root.append(contentButton)
-  contentButton.click()
-  await settle()
-  assert.equal(contentClicked.toggle.getAttribute('aria-expanded'), 'true')
-  contentClicked.root.setAttribute('data-state', 'ok')
-  await settle()
-  assert.equal(contentClicked.toggle.getAttribute('aria-expanded'), 'false', 'content clicks do not claim the Think header')
-  assert.equal(contentClicked.clicks, 2)
-
-  // Real keyboard activation of the Think row control is a takeover: Enter and
-  // Space close the running row, and settling later must not click it again.
-  for (const key of ['Enter', ' ']) {
-    const keyboard = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
-    await settle()
-    assert.equal(keyboard.toggle.getAttribute('aria-expanded'), 'true')
-    const event = {
-      type: 'keydown', key, target: keyboard.toggle, currentTarget: keyboard.toggle, defaultPrevented: false,
-      preventDefault() { this.defaultPrevented = true }, stopPropagation() {},
-    }
-    keyboard.toggle.onKeyDown?.(event)
-    document.dispatchPhase('keydown', event, false)
-    await settle()
-    assert.equal(event.defaultPrevented, true, `host handles ${key === ' ' ? 'Space' : key}`)
-    assert.equal(keyboard.toggle.getAttribute('aria-expanded'), 'false', 'the reader closed the Think row by keyboard')
-    keyboard.root.setAttribute('data-state', 'ok')
-    await settle()
-    assert.equal(keyboard.toggle.getAttribute('aria-expanded'), 'false', 'the keyboard-touched Think row stays closed')
-    assert.equal(keyboard.clicks, 1, 'no automatic collapse or reopen click after keyboard takeover')
+  for (const state of ['ok', 'error', 'stopped', 'mystery']) {
+    const settled = makeRow({ 'data-variant': 'think', 'data-state': state })
+    await flushMicrotasks()
+    assert.equal(settled.clicks, 0, `${state} never expands`)
+    assert.equal(settled.toggle.getAttribute('aria-expanded'), 'false')
   }
 
-  // Turning the switch off stops observation; turning it on rescans running rows.
-  // A row that finished while the switch was off is history after re-enabling.
+  // Native state transitions and host-initiated folds never become a plugin collapse.
+  running.root.setAttribute('data-state', 'ok')
+  await flushMicrotasks()
+  assert.equal(running.clicks, 1)
+  assert.equal(running.toggle.getAttribute('aria-expanded'), 'true', 'a settled row stays open until the host closes it')
+  running.setExpanded(false)
+  await flushMicrotasks()
+  assert.equal(running.clicks, 1, 'the plugin does not reopen a settled row or close anything itself')
+  assert.equal(running.toggle.getAttribute('aria-expanded'), 'false')
+  runtime.dispose()
+})
+
+test('retries of an unconfirmed expansion are throttled to one second and stop after three dispatches', async () => {
+  const { makeRow, runtime, clock } = makeRuntime({ enabled: true })
+  await flushMicrotasks()
+  const row = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
+  // Host accepts the click without committing aria-expanded yet.
+  row.toggle.onClick = () => { row.clicks += 1 }
+  await flushMicrotasks()
+  assert.equal(row.clicks, 1)
+  assert.equal(row.toggle.getAttribute('aria-expanded'), 'false')
+  assert.equal(runtime.trackedCount, 1)
+
+  clock.now = 10999
+  row.root.setAttribute('data-state', 'preparing')
+  await flushMicrotasks()
+  assert.equal(row.clicks, 1, 'a mutation inside the throttle window does not dispatch')
+  assert.equal(runtime.trackedCount, 1)
+
+  clock.now = 11000
+  row.root.setAttribute('data-state', 'running')
+  await flushMicrotasks()
+  assert.equal(row.clicks, 2, 'exactly one second later the retry is allowed')
+
+  clock.now = 11999
+  row.root.setAttribute('data-state', 'preparing')
+  await flushMicrotasks()
+  assert.equal(row.clicks, 2)
+
+  clock.now = 12000
+  row.root.setAttribute('data-state', 'running')
+  await flushMicrotasks()
+  assert.equal(row.clicks, 3, 'the third dispatched click consumes the budget')
+  assert.equal(runtime.trackedCount, 0, 'three unconfirmed dispatches are terminal')
+
+  clock.now = 30000
+  row.root.setAttribute('data-state', 'preparing')
+  await flushMicrotasks()
+  row.root.setAttribute('data-state', 'running')
+  await flushMicrotasks()
+  assert.equal(row.clicks, 3, 'later DOM changes cannot restart an exhausted row')
+  assert.equal(runtime.trackedCount, 0)
   runtime.setEnabled(false)
-  held.root.setAttribute('data-state', 'ok')
-  await settle()
-  assert.equal(held.toggle.getAttribute('aria-expanded'), 'true', 'nothing collapses while the switch is off')
-  assert.equal(held.clicks, 1)
-  const late = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
-  await settle()
-  assert.equal(late.toggle.getAttribute('aria-expanded'), 'false', 'nothing happens while the switch is off')
-  assert.equal(late.clicks, 0)
   runtime.setEnabled(true)
-  await settle()
-  assert.equal(held.toggle.getAttribute('aria-expanded'), 'true', 'a row that settled while off stays expanded after re-enabling')
-  assert.equal(held.clicks, 1)
-  assert.equal(late.toggle.getAttribute('aria-expanded'), 'true', 're-enabling applies to the rows running now')
-  assert.equal(late.clicks, 1)
-
-  // Disposal stops the observer and drops the row's pending collapse.
-  runtime.dispose()
-  late.root.setAttribute('data-state', 'ok')
-  await settle()
-  assert.equal(late.toggle.getAttribute('aria-expanded'), 'true')
-  assert.equal(late.clicks, 1)
-  assert.equal(document.observer, null)
-})
-
-test('the auto-disclosure runtime caps retries per row without timer-driven retries', async () => {
-  const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
-  const { document, makeRow, FakeMutationObserver } = makeFakeDom()
-  const settle = async () => { for (let i = 0; i < 240; i++) await Promise.resolve() }
-  let clock = 50000
-  const stubborn = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
-  // A host handler that ignores the synthetic click: aria-expanded stays false.
-  stubborn.toggle.onClick = () => { stubborn.clicks += 1 }
-  const runtime = createAutoDisclosureRuntime({
-    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => clock, defer: (run) => queueMicrotask(run),
-  })
-  const blip = async (state) => { stubborn.root.setAttribute('data-state', state); await settle() }
-
-  await settle()
-  assert.equal(stubborn.clicks, 1, 'the first scan tries once')
-
-  // Any state mutation triggers a re-evaluation; within 1 s the same action is
-  // throttled, after 1 s it is retried, and after three clicks it stops forever.
-  clock += 500
-  await blip('preparing')
-  assert.equal(stubborn.clicks, 1, 'no retry within one second')
-  clock += 600
-  await blip('running')
-  assert.equal(stubborn.clicks, 2, 'retried after the interval')
-  clock += 1000
-  await blip('preparing')
-  assert.equal(stubborn.clicks, 3, 'third and last attempt')
-  clock += 5000
-  await blip('running')
-  await blip('preparing')
-  assert.equal(stubborn.clicks, 3, 'the per-element cap is final')
+  await flushMicrotasks()
+  clock.now += 5000
+  row.root.setAttribute('data-state', 'preparing')
+  await flushMicrotasks()
+  assert.equal(row.clicks, 3, 'the weak exhausted memory survives switching off and on until disposal')
   runtime.dispose()
 })
 
-test('auto-disclosure counts only dispatched clicks and gives collapse its own retry budget', async () => {
-  const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
-  const { document, makeRow, FakeMutationObserver } = makeFakeDom()
-  const settle = async () => { for (let i = 0; i < 240; i++) await Promise.resolve() }
-  let clock = 70000
-  const flaky = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
-  let attempts = 0
-  // The host ignores the first two expand clicks and honors the third.
-  flaky.toggle.onClick = () => {
-    attempts += 1
-    flaky.clicks += 1
-    if (attempts >= 3) flaky.setExpanded(flaky.toggle.getAttribute('aria-expanded') !== 'true')
-  }
-  const runtime = createAutoDisclosureRuntime({
-    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => clock, defer: (run) => queueMicrotask(run),
-  })
-  await settle()
-  assert.equal(flaky.clicks, 1, 'first expand attempt is ignored by the host')
-  assert.equal(flaky.toggle.getAttribute('aria-expanded'), 'false')
-  clock += 500
-  flaky.root.setAttribute('data-state', 'preparing')
-  await settle()
-  assert.equal(flaky.clicks, 1, 'no retry inside one second')
-  clock += 600
-  flaky.root.setAttribute('data-state', 'running')
-  await settle()
-  assert.equal(flaky.clicks, 2, 'second attempt after the interval is still ignored')
-  clock += 1000
-  flaky.root.setAttribute('data-state', 'preparing')
-  await settle()
-  assert.equal(flaky.clicks, 3, 'third attempt is honored')
-  assert.equal(flaky.toggle.getAttribute('aria-expanded'), 'true')
+test('a disabled control does not consume the retry budget and a late host commit starts fresh work after a later fold', async () => {
+  const { makeRow, runtime, clock } = makeRuntime({ enabled: true })
+  await flushMicrotasks()
 
-  // The successful expansion reset the budget: collapse is attempted instead
-  // of being starved by the three clicks the expansion already consumed.
-  flaky.root.setAttribute('data-state', 'ok')
-  await settle()
-  assert.equal(flaky.toggle.getAttribute('aria-expanded'), 'false', 'the owned row still collapses after retried expansion')
-  assert.equal(flaky.clicks, 4, 'one collapse click after the three expand attempts')
-
-  // A disabled control receives no click; that non-attempt neither burns the
-  // budget nor throttles the next mutation.
   const disabled = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
   disabled.toggle.disabled = true
-  await settle()
-  assert.equal(disabled.clicks, 0, 'a disabled control is not clicked')
-  assert.equal(disabled.toggle.getAttribute('aria-expanded'), 'false')
-  assert.equal(runtime.trackedCount, 0, 'the untracked row is released after the undeliverable click')
+  await flushMicrotasks()
+  assert.equal(disabled.clicks, 0)
+  assert.equal(runtime.trackedCount, 0, 'a click that was never dispatched leaves no tracked entry')
   disabled.toggle.disabled = false
   disabled.root.setAttribute('data-state', 'preparing')
-  await settle()
-  assert.equal(disabled.clicks, 1, 'the next mutation can click immediately without a burned attempt')
+  await flushMicrotasks()
+  assert.equal(disabled.clicks, 1)
   assert.equal(disabled.toggle.getAttribute('aria-expanded'), 'true')
-  disabled.root.setAttribute('data-state', 'ok')
-  await settle()
-  assert.equal(disabled.toggle.getAttribute('aria-expanded'), 'false')
-  assert.equal(disabled.clicks, 2)
-  runtime.dispose()
-})
 
-test('the auto-disclosure runtime expands live step groups, collapses them when the shimmer goes, and respects manual clicks', async () => {
-  const { plugin } = loadBundle({ hasDocument: false })
-  const { createAutoDisclosureRuntime, autoDisclosureGroupState } = plugin.__internals
-  const { document, makeRow, makeGroup, FakeElement, FakeMutationObserver } = makeFakeDom()
-  const settle = async () => { for (let i = 0; i < 240; i++) await Promise.resolve() }
-  const clock = 200000
+  const late = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
+  late.toggle.onClick = () => { late.clicks += 1 }
+  await flushMicrotasks()
+  assert.equal(late.clicks, 1)
+  clock.now += 1000
+  late.root.setAttribute('data-state', 'preparing')
+  await flushMicrotasks()
+  assert.equal(late.clicks, 2)
+  assert.equal(runtime.trackedCount, 1, 'still awaiting the host commit')
+  late.setExpanded(true)
+  await flushMicrotasks()
+  assert.equal(late.clicks, 2)
+  assert.equal(runtime.trackedCount, 0, 'the late aria=true commits the expansion')
 
-  // Pure header mapping: an active TextShimmer (`data-shimmer`) means live, its
-  // absence means settled, and a missing control is not a contract match.
-  assert.equal(autoDisclosureGroupState(undefined), null)
-  assert.equal(autoDisclosureGroupState({}), null)
-  const shimmerProbe = new FakeElement('button', { 'aria-expanded': 'false' }, document)
-  assert.equal(autoDisclosureGroupState(shimmerProbe), 'ok', 'no shimmer → settled')
-  shimmerProbe.append(new FakeElement('span', { 'data-shimmer': '' }, document))
-  assert.equal(autoDisclosureGroupState(shimmerProbe), 'running', 'shimmer inside the header → live')
-
-  const input = new FakeElement('textarea', {}, document)
-  document.body.append(input)
-  document.activeElement = input
-  // Already on screen before the plugin starts (standard work-details mode).
-  const live = makeGroup({ live: true, focusOnClick: true })
-  const inner = makeRow({ 'data-variant': 'think', 'data-state': 'running' }, { parent: live.root })
-  const flat = makeGroup({ flat: true, live: true })
-  const history = makeGroup({ live: false })
-  history.button.click() // a historical, reader-opened group before the plugin started
-  const manual = makeGroup({ live: true })
-  const closingByRemoval = makeGroup({ live: true })
-  const later = makeGroup({ live: false })
-
-  const runtime = createAutoDisclosureRuntime({
-    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => clock, defer: (run) => queueMicrotask(run),
-  })
-
-  await settle()
-  assert.equal(live.button.getAttribute('aria-expanded'), 'true', 'a live step group is expanded at startup')
-  assert.equal(live.clicks, 1)
-  assert.equal(inner.toggle.getAttribute('aria-expanded'), 'true', 'the running row inside the group is evaluated too')
-  assert.equal(document.activeElement, input, 'the header click focus() is undone; the composer keeps focus')
-  assert.deepEqual(live.button.focusCalls[0], { preventScroll: true }, 'the header is pre-focused without scrolling')
-  assert.deepEqual(input.focusCalls.at(-1), { preventScroll: true }, 'the restored reader focus does not scroll either')
-  assert.equal(flat.button.getAttribute('aria-expanded'), 'false', 'a flat group (data-group-expanded-mode) is skipped')
-  assert.equal(flat.clicks, 0)
-  assert.equal(history.button.getAttribute('aria-expanded'), 'true', 'a historical reader-opened group is never touched')
-  assert.equal(history.clicks, 1, 'only the manual click before the plugin started')
-  assert.equal(manual.button.getAttribute('aria-expanded'), 'true')
-  assert.equal(closingByRemoval.button.getAttribute('aria-expanded'), 'true')
-  assert.equal(later.button.getAttribute('aria-expanded'), 'false', 'a settled group with no shimmer is not opened')
-  assert.equal(later.clicks, 0)
-
-  // shimmer appears → the group opens.
-  later.setLive(true)
-  await settle()
-  assert.equal(later.button.getAttribute('aria-expanded'), 'true', 'shimmer appearing opens the group')
-  assert.equal(later.clicks, 1)
-
-  // shimmer disappears → the untouched group collapses again.
-  later.setLive(false)
-  await settle()
-  assert.equal(later.button.getAttribute('aria-expanded'), 'false', 'losing the shimmer collapses the group')
-  assert.equal(later.clicks, 2)
-
-  // A reader click on the group header takes the group over for good.
-  manual.button.click()
-  await settle()
-  assert.equal(manual.button.getAttribute('aria-expanded'), 'false')
-  assert.equal(manual.clicks, 2, 'one plugin expand click + one reader click')
-  manual.setLive(false)
-  await settle()
-  assert.equal(manual.button.getAttribute('aria-expanded'), 'false', 'a manually touched group stays as the reader left it')
-  assert.equal(manual.clicks, 2, 'the plugin does not click a touched group again')
-
-  // The inner Think row settles and collapses by the existing row rules.
-  inner.root.setAttribute('data-state', 'ok')
-  await settle()
-  assert.equal(inner.toggle.getAttribute('aria-expanded'), 'false')
-  live.setLive(false)
-  await settle()
-  assert.equal(live.button.getAttribute('aria-expanded'), 'false', 'the untouched live group collapses when it closes')
-  assert.equal(live.clicks, 2)
-  assert.equal(document.activeElement, input)
-
-  // Removing the whole shimmer span is a pure childList removal (no attribute
-  // change): the removed-node path must still enqueue this group.
-  closingByRemoval.button.removeChild(closingByRemoval.shimmer)
-  await settle()
-  assert.equal(closingByRemoval.button.getAttribute('aria-expanded'), 'false', 'a removed shimmer span triggers the collapse')
-  assert.equal(closingByRemoval.clicks, 2)
-
-  // A live group mounted later brings its rows along (added-node subtree scan).
-  const fresh = makeGroup({ live: true })
-  const freshInner = makeRow({ 'data-variant': 'think', 'data-state': 'running' }, { parent: fresh.root })
-  await settle()
-  assert.equal(fresh.button.getAttribute('aria-expanded'), 'true', 'a newly mounted live group is expanded')
-  assert.equal(freshInner.toggle.getAttribute('aria-expanded'), 'true', 'its running row is expanded in the same pass')
-
-  // A flat group's later activity changes never make it a target either.
-  flat.setLive(false)
-  await settle()
-  assert.equal(flat.clicks, 0, 'flat groups stay excluded whatever their shimmer does')
-  assert.equal(history.clicks, 1, 'historical groups stay untouched')
-
-  runtime.dispose()
-})
-
-test('auto-disclosure opens a live step group and its running Think rows in one pass, without timers or touching tools', async () => {
-  const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
-  const { document, makeRow, makeGroup, FakeMutationObserver } = makeFakeDom()
-  const settle = async () => { for (let i = 0; i < 240; i++) await Promise.resolve() }
-  const runtime = createAutoDisclosureRuntime({
-    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => 700000,
-    defer: (run) => queueMicrotask(run),
-  })
-  await settle()
-
-  // The group and its rows arrive together. No settle barrier or timer delays
-  // the inner rows: the same coalesced pass expands the group and each running
-  // Think row, while every tool-card shape stays untouched.
-  const group = makeGroup({ live: true })
-  const first = makeRow({ 'data-variant': 'think', 'data-state': 'running' }, { parent: group.root })
-  const second = makeRow({ 'data-variant': 'think', 'data-state': 'running' }, { parent: group.root })
-  const tools = [
-    makeRow({ 'data-inspect-scope': '', 'data-tool': 'write', 'data-state': 'running' }, { parent: group.root }),
-    makeRow({ 'data-inspect-scope': '', 'data-sample': 'bash', 'data-variant': 'bash', 'data-state': 'running' }, { parent: group.root }),
-    makeRow({ 'data-program-call': 'read', 'data-state': 'running' }, { parent: group.root }),
-  ]
-  await settle()
-
-  assert.equal(group.button.getAttribute('aria-expanded'), 'true')
-  assert.equal(first.toggle.getAttribute('aria-expanded'), 'true')
-  assert.equal(second.toggle.getAttribute('aria-expanded'), 'true')
-  assert.deepEqual([group.clicks, first.clicks, second.clicks], [1, 1, 1])
-  for (const tool of tools) {
-    assert.equal(tool.clicks, 0, 'a running tool inside the group is never clicked')
-    assert.equal(tool.toggle.getAttribute('aria-expanded'), 'false')
-  }
-  assert.equal(runtime.trackedCount, 3, 'only the group and its two Think rows are owned')
-
-  // Once the turn settles, the header and both owned rows close; tools still are not touched.
-  group.setLive(false)
-  first.root.setAttribute('data-state', 'ok')
-  second.root.setAttribute('data-state', 'ok')
-  for (const tool of tools) tool.root.setAttribute('data-state', 'ok')
-  await settle()
-  assert.equal(group.button.getAttribute('aria-expanded'), 'false')
-  assert.equal(first.toggle.getAttribute('aria-expanded'), 'false')
-  assert.equal(second.toggle.getAttribute('aria-expanded'), 'false')
-  assert.deepEqual([group.clicks, first.clicks, second.clicks], [2, 2, 2])
-  for (const tool of tools) assert.equal(tool.clicks, 0, 'settling tools still never clicks them')
+  late.setExpanded(false)
+  await flushMicrotasks()
+  assert.equal(late.clicks, 3, 'folding an active row after confirmation is a fresh expansion request with a fresh budget')
+  assert.equal(runtime.trackedCount, 1, 'the new request is unconfirmed until the host commits it')
+  late.setExpanded(true)
+  await flushMicrotasks()
   assert.equal(runtime.trackedCount, 0)
+  runtime.dispose()
+})
 
-  // A group containing only tools still opens and closes its own header; its
-  // children never become candidates or owned entries.
-  const toolOnly = makeGroup({ live: true })
-  const child = makeRow({ 'data-tool': 'write', 'data-state': 'running' }, { parent: toolOnly.root })
-  await settle()
-  assert.equal(toolOnly.button.getAttribute('aria-expanded'), 'true')
-  assert.equal(toolOnly.clicks, 1)
-  assert.equal(child.clicks, 0)
+test('a late aria=true confirmation after the third dispatch clears exhaustion and allows a fresh expansion request', async () => {
+  const { makeRow, runtime, clock } = makeRuntime({ enabled: true })
+  await flushMicrotasks()
+  const row = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
+  row.toggle.onClick = () => { row.clicks += 1 }
+  await flushMicrotasks()
+  assert.equal(row.clicks, 1)
   assert.equal(runtime.trackedCount, 1)
-  toolOnly.setLive(false)
-  child.root.setAttribute('data-state', 'ok')
-  await settle()
-  assert.equal(toolOnly.button.getAttribute('aria-expanded'), 'false')
-  assert.deepEqual([toolOnly.clicks, child.clicks], [2, 0])
+  for (const expected of [2, 3]) {
+    clock.now += 1000
+    row.root.setAttribute('data-state', expected === 2 ? 'preparing' : 'running')
+    await flushMicrotasks()
+    assert.equal(row.clicks, expected)
+  }
+  assert.equal(runtime.trackedCount, 0, 'the third unconfirmed dispatch is terminal while waiting')
+
+  // The host commits the third click late; that confirmation must clear the terminal mark.
+  row.setExpanded(true)
+  await flushMicrotasks()
+  assert.equal(row.clicks, 3)
+  assert.equal(runtime.trackedCount, 0)
+
+  // The row is still active and the host folds it: this is a fresh request with a fresh budget.
+  row.setExpanded(false)
+  await flushMicrotasks()
+  assert.equal(row.clicks, 4)
+  assert.equal(runtime.trackedCount, 1, 'the fourth click is the first attempt of a new request')
+  row.setExpanded(true)
+  await flushMicrotasks()
   assert.equal(runtime.trackedCount, 0)
   runtime.dispose()
 })
 
-test('auto-disclosure pre-focuses only step-group headers and still clicks when focus is missing or throws', async () => {
-  const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
-  const { document, makeRow, makeGroup, FakeElement, FakeMutationObserver } = makeFakeDom()
-  const settle = async () => { for (let i = 0; i < 240; i++) await Promise.resolve() }
-  const clock = 300000
-  const input = new FakeElement('textarea', {}, document)
-  document.body.append(input)
-  document.activeElement = input
-
-  // An ordinary DisclosureRow toggle never focuses itself in the host. The
-  // plugin must not pre-focus it: that needless blur→focus pair is what ends
-  // an in-progress IME composition.
-  const normal = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
-  const order = []
-  const click = normal.toggle.click.bind(normal.toggle)
-  normal.toggle.click = () => { order.push('click'); click() }
-  // A future host handler that does focus is still compensated afterwards,
-  // without any pre-focus on the plugin's side.
-  const hostFocuses = makeRow({ 'data-variant': 'think', 'data-state': 'running' }, { focusOnClick: true })
-  // Missing/throwing focus() on an ordinary row is irrelevant: it is never called.
-  const withoutFocus = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
-  withoutFocus.toggle.focus = undefined
-  const throwingFocus = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
-  throwingFocus.toggle.focus = () => { throw new Error('focus should not be called on a plain disclosure') }
-
-  // Only the step-group header is pre-focused (its host handler calls
-  // focus() before toggling). Missing/throwing focus() must not abort its click.
-  const header = makeGroup({ live: true, focusOnClick: false })
-  const headerFocus = []
-  const rawFocus = header.button.focus.bind(header.button)
-  header.button.focus = (options) => {
-    headerFocus.push(options?.preventScroll === true ? 'preventScroll' : 'plain')
-    rawFocus(options)
-  }
-  const headerWithoutFocus = makeGroup({ live: true })
-  headerWithoutFocus.button.focus = undefined
-  const headerThrowing = makeGroup({ live: true })
-  headerThrowing.button.focus = () => { throw new Error('focus options unsupported') }
-
-  const runtime = createAutoDisclosureRuntime({
-    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => clock, defer: (run) => queueMicrotask(run),
+test('a live step group and its running Think rows expand in one pass; settling never collapses them', async () => {
+  let scheduled = 0
+  const { makeRow, makeGroup, runtime } = makeRuntime({
+    enabled: false,
+    defer: (run) => { scheduled += 1; queueMicrotask(run) },
   })
-  await settle()
-
-  assert.deepEqual(order, ['click'], 'the ordinary row is clicked with no pre-focus call before it')
-  assert.deepEqual(normal.toggle.focusCalls, [], 'an ordinary DisclosureRow control is never focused by the plugin')
-  assert.equal(normal.clicks, 1)
-  assert.equal(normal.toggle.getAttribute('aria-expanded'), 'true')
-  assert.equal(hostFocuses.clicks, 1)
-  assert.equal(hostFocuses.toggle.getAttribute('aria-expanded'), 'true')
-  assert.deepEqual(hostFocuses.toggle.focusCalls, [undefined], 'only the host handler focused that row')
-  assert.deepEqual(withoutFocus.toggle.focusCalls, [], 'focus is not called on a plain disclosure')
-  assert.equal(withoutFocus.clicks, 1, 'a control without focus() is still clicked')
-  assert.equal(withoutFocus.toggle.getAttribute('aria-expanded'), 'true')
-  assert.equal(throwingFocus.clicks, 1, 'a throwing focus() does not abort a plain disclosure click')
-  assert.equal(throwingFocus.toggle.getAttribute('aria-expanded'), 'true')
-
-  assert.deepEqual(headerFocus, ['preventScroll'], 'the group header is pre-focused with preventScroll before its click')
-  assert.equal(header.button.scrollCalls, 0, 'the preventScroll prefocus makes the host focus() a no-op with no scroll')
-  assert.equal(header.clicks, 1)
-  assert.equal(header.button.getAttribute('aria-expanded'), 'true')
-  assert.equal(headerWithoutFocus.clicks, 1, 'a group header without focus() is still clicked')
-  assert.equal(headerWithoutFocus.button.getAttribute('aria-expanded'), 'true')
-  assert.equal(headerThrowing.clicks, 1, 'a throwing focus() does not abort a group header click')
-  assert.equal(headerThrowing.button.getAttribute('aria-expanded'), 'true')
-  assert.deepEqual(
-    input.focusCalls,
-    [{ preventScroll: true }, { preventScroll: true }],
-    'the host-focusing row click and the group header prefocus both restore the composer with preventScroll',
-  )
-  assert.equal(document.activeElement, input)
-
-  // With no meaningful focus beforehand, the group header the host focused is blurred.
-  document.activeElement = document.body
-  const fromBody = makeGroup({ live: true, focusOnClick: true })
-  await settle()
-  assert.equal(fromBody.clicks, 1)
-  assert.equal(fromBody.button.getAttribute('aria-expanded'), 'true')
-  assert.deepEqual(fromBody.button.focusCalls[0], { preventScroll: true })
-  assert.equal(fromBody.button.scrollCalls, 0)
-  assert.equal(document.activeElement, document.body, 'with no prior focus the clicked control is blurred')
-  runtime.dispose()
-})
-
-test('auto-disclosure never clicks or tracks tool-call cards (data-tool, data-sample, data-program-call) in a mixed DOM', async () => {
-  const { createAutoDisclosureRuntime, findAutoDisclosureControl } = loadBundle({ hasDocument: false }).plugin.__internals
-  const { document, makeRow, makeGroup, FakeElement, FakeMutationObserver } = makeFakeDom()
-  const settle = async () => { for (let i = 0; i < 240; i++) await Promise.resolve() }
-  const clock = 350000
-  const input = new FakeElement('textarea', {}, document)
-  document.body.append(input)
-  document.activeElement = input
-
-  // Root attributes mirror installed DSH 0.3.0-rc.4 tool views. Every shape is
-  // present as a genuinely clickable, running, collapsed DisclosureRow with a
-  // complete aria-expanded contract, so the negative result cannot pass just
-  // because the fixture lacks tools. skill/present/cordis_define/cua lack
-  // data-variant; the bash sample lacks data-tool; generic ToolRow carries both
-  // data-inspect-scope and data-tool; ProgramCallRow carries data-program-call.
-  const shapes = [
-    ['skill', { 'data-inspect-scope': '', 'data-tool': 'skill', 'data-state': 'running' }],
-    ['present', { 'data-tool': 'present', 'data-inspect-scope': '', 'data-state': 'running' }],
-    ['cordis_define', { 'data-inspect-scope': '', 'data-tool': 'cordis_define', 'data-state': 'running' }],
-    ['cua', { 'data-tool': 'cua', 'data-state': 'running' }],
-    ['bash sample', { 'data-inspect-scope': '', 'data-sample': 'bash', 'data-variant': 'bash', 'data-state': 'running' }],
-    ['generic ToolRow', { 'data-inspect-scope': '', 'data-variant': 'write', 'data-tool': 'write', 'data-state': 'running' }],
-    ['ProgramCallRow', { 'data-program-call': 'read', 'data-state': 'running' }],
-    ['question leading button', { 'data-inspect-scope': '', 'data-variant': 'others', 'data-tool': 'ask_user_question', 'data-state': 'running' }, { buttonToggle: true }],
-  ]
-  const rows = shapes.map(([name, attributes, options]) => ({ name, row: makeRow(attributes, options) }))
-  // Same data-tool/data-state shape, but CordisCallHeader is never expandable:
-  // no DisclosureRow toggle exists, so the card must be left alone.
-  const nonCollapsible = makeRow({ 'data-tool': 'cordis_stop', 'data-state': 'running' }, { expandable: false })
-  // A tool opened by the host while running and a tool opened by the reader's
-  // own click are both outside the plugin's ownership; neither may be collapsed
-  // when it settles, and a historical tool stays as the reader left it.
-  const hostOpenedTool = makeRow({ 'data-inspect-scope': '', 'data-tool': 'pwsh', 'data-state': 'running' })
-  const readerToggledTool = makeRow({ 'data-inspect-scope': '', 'data-variant': 'read', 'data-tool': 'read', 'data-state': 'running' })
-  const historicalTool = makeRow({ 'data-tool': 'present', 'data-state': 'ok' })
-  historicalTool.setExpanded(true)
-  // Non-tool process rows (slash-command status, agent-team command) remain out
-  // of scope even though they also have running states and DisclosureRows.
-  const commandStatus = makeRow({ 'data-variant': 'others', 'data-state': 'running' })
-  const teamCommand = makeRow({ 'data-team-command': '', 'data-state': 'running' })
-
-  // Mixed DOM: a running plugin-owned Think, a reader-opened running Think and
-  // a live step group with a running tool inside are evaluated in the same
-  // runtime pass as every tool shape above.
-  const pluginThink = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
-  const readerThink = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
-  readerThink.setExpanded(true)
-  const group = makeGroup({ live: true })
-  const innerTool = makeRow({ 'data-tool': 'write', 'data-state': 'running' }, { parent: group.root })
-
-  // Synthetic overlap nodes combine a Think/group shape with a tool marker.
-  // They match the bare candidate selector, but any tool marker must veto the
-  // whole auto-disclosure path: no click, no ownership entry and no manual claim.
-  const overlaps = [
-    ['Think + data-tool', makeRow({ 'data-variant': 'think', 'data-state': 'running', 'data-tool': 'write' })],
-    ['Think + data-sample', makeRow({ 'data-variant': 'think', 'data-state': 'running', 'data-sample': 'bash' })],
-    ['Think + data-program-call', makeRow({ 'data-variant': 'think', 'data-state': 'running', 'data-program-call': 'read' })],
-  ]
-  for (const [name, row] of overlaps) {
-    assert.equal(findAutoDisclosureControl(row.root), null, `${name} overlap has no automatic disclosure control`)
-  }
-  const overlapGroup = makeGroup({ live: true })
-  overlapGroup.root.setAttribute('data-tool', 'write')
-  assert.equal(findAutoDisclosureControl(overlapGroup.root), null, 'a tool-marked step group is rejected too')
-
-  const runtime = createAutoDisclosureRuntime({
-    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => clock, defer: (run) => queueMicrotask(run),
-  })
-  await settle()
-
-  // Positive scope in the same DOM: the owned Think opens and the live step
-  // group expands, but nothing else is clicked.
-  assert.equal(pluginThink.toggle.getAttribute('aria-expanded'), 'true', 'the running plugin-owned Think row still expands')
-  assert.equal(pluginThink.clicks, 1)
-  assert.equal(group.button.getAttribute('aria-expanded'), 'true', 'the live step-group header still expands')
-  assert.equal(group.clicks, 1)
-
-  // Overlap nodes were in the startup DOM and match the bare selector, yet the
-  // tool markers keep every one of them untouched and out of the ownership map.
-  for (const [name, row] of overlaps) {
-    assert.equal(row.clicks, 0, `${name} overlap is never auto-clicked`)
-    assert.equal(row.toggle.getAttribute('aria-expanded'), 'false', `${name} overlap stays collapsed`)
-    assert.deepEqual(row.toggle.focusCalls, [], `${name} overlap is never pre-focused`)
-  }
-  assert.equal(overlapGroup.clicks, 0, 'a tool-marked overlap step group is never auto-clicked')
-  assert.equal(overlapGroup.button.getAttribute('aria-expanded'), 'false')
-
-  // Decisive negative regression: every tool variant has 0 clicks, keeps its
-  // collapsed aria-expanded=false and is absent from the ownership map.
-  for (const { name, row } of rows) {
-    assert.equal(row.clicks, 0, `${name} is never clicked while running`)
-    assert.equal(row.toggle.getAttribute('aria-expanded'), 'false', `${name} stays collapsed`)
-    assert.deepEqual(row.toggle.focusCalls, [], `${name} is never pre-focused`)
-  }
-  assert.equal(nonCollapsible.clicks, 0, 'a non-expandable tool card is never clicked')
-  assert.equal(nonCollapsible.toggle.getAttribute('aria-expanded'), null)
-  assert.equal(hostOpenedTool.clicks, 0)
-  assert.equal(hostOpenedTool.toggle.getAttribute('aria-expanded'), 'false')
-  assert.equal(readerToggledTool.clicks, 0)
-  assert.equal(readerToggledTool.toggle.getAttribute('aria-expanded'), 'false')
-  assert.equal(historicalTool.clicks, 0)
-  assert.equal(historicalTool.toggle.getAttribute('aria-expanded'), 'true', 'a historical reader-opened tool stays open')
-  assert.equal(commandStatus.clicks, 0, 'a slash-command status row is not a candidate')
-  assert.equal(commandStatus.toggle.getAttribute('aria-expanded'), 'false')
-  assert.equal(teamCommand.clicks, 0, 'an agent-team command row is not a candidate')
-  assert.equal(teamCommand.toggle.getAttribute('aria-expanded'), 'false')
-  assert.equal(innerTool.clicks, 0, 'a tool row inside the expanded group is never clicked')
-  assert.equal(innerTool.toggle.getAttribute('aria-expanded'), 'false')
-  assert.equal(readerThink.toggle.getAttribute('aria-expanded'), 'true')
-  assert.equal(readerThink.clicks, 0)
-  assert.equal(runtime.trackedCount, 2, 'only the owned Think row and the live step group are tracked; no tool card is')
-  assert.equal(document.activeElement, input, 'neither Think nor group work steals the composer focus')
-
-  // The host itself opens a running tool (no synthetic click from the plugin).
-  hostOpenedTool.setExpanded(true)
-  // The reader clicks a different running tool's own control.
-  readerToggledTool.toggle.click()
-  await settle()
-  assert.equal(hostOpenedTool.toggle.getAttribute('aria-expanded'), 'true')
-  assert.equal(hostOpenedTool.clicks, 0, 'host-opened tool state is not clicked by the plugin')
-  assert.equal(readerToggledTool.toggle.getAttribute('aria-expanded'), 'true')
-  assert.equal(readerToggledTool.clicks, 1, 'only the reader click reaches that tool')
-  assert.equal(runtime.trackedCount, 2, 'tool mutations neither add nor remove plugin-owned entries')
-
-  // A manual click on a tool-marked Think overlap still belongs to the host: it
-  // toggles that synthetic row but cannot enter readerOwned or disturb the real
-  // Think/group ownership.
-  overlaps[0][1].toggle.click()
-  await settle()
-  assert.equal(overlaps[0][1].clicks, 1, 'the synthetic overlap only sees the reader click')
-  assert.equal(overlaps[0][1].toggle.getAttribute('aria-expanded'), 'true')
-  assert.equal(runtime.trackedCount, 2, 'a manual overlap click leaves real Think and group ownership untouched')
-
-  // Everything settles. Only the untouched Think row the plugin opened closes;
-  // every tool keeps its open or closed state exactly as the host/reader left it.
-  for (const { row } of rows) row.root.setAttribute('data-state', 'ok')
-  for (const [, row] of overlaps) row.root.setAttribute('data-state', 'ok')
-  pluginThink.root.setAttribute('data-state', 'ok')
-  readerThink.root.setAttribute('data-state', 'ok')
-  hostOpenedTool.root.setAttribute('data-state', 'ok')
-  readerToggledTool.root.setAttribute('data-state', 'ok')
-  historicalTool.root.setAttribute('data-state', 'error')
-  historicalTool.root.setAttribute('data-state', 'ok')
-  await settle()
-  assert.equal(pluginThink.toggle.getAttribute('aria-expanded'), 'false', 'the plugin-owned settled Think row collapses')
-  assert.equal(pluginThink.clicks, 2)
-  assert.equal(readerThink.toggle.getAttribute('aria-expanded'), 'true', 'a reader-opened Think row is not collapsed')
-  assert.equal(readerThink.clicks, 0)
-  for (const { name, row } of rows) {
-    assert.equal(row.clicks, 0, `${name} is still never clicked after settling`)
-    assert.equal(row.toggle.getAttribute('aria-expanded'), 'false', `${name} stays exactly as it was left`)
-  }
-  assert.equal(nonCollapsible.clicks, 0)
-  assert.equal(nonCollapsible.toggle.getAttribute('aria-expanded'), null)
-  assert.equal(hostOpenedTool.clicks, 0)
-  assert.equal(hostOpenedTool.toggle.getAttribute('aria-expanded'), 'true', 'a tool the host opened while running stays open')
-  assert.equal(readerToggledTool.clicks, 1, 'the plugin never adds a collapse click to a tool the reader opened')
-  assert.equal(readerToggledTool.toggle.getAttribute('aria-expanded'), 'true', 'a tool the reader opened stays open after settling')
-  assert.equal(historicalTool.clicks, 0)
-  assert.equal(historicalTool.toggle.getAttribute('aria-expanded'), 'true')
-  assert.equal(commandStatus.clicks, 0)
-  assert.equal(teamCommand.clicks, 0)
-  assert.equal(innerTool.clicks, 0)
-  assert.equal(innerTool.toggle.getAttribute('aria-expanded'), 'false')
-  assert.equal(overlaps[0][1].clicks, 1)
-  assert.equal(overlaps[0][1].toggle.getAttribute('aria-expanded'), 'true', 'the manually opened overlap is not auto-collapsed')
-  for (const [name, row] of overlaps.slice(1)) {
-    assert.equal(row.clicks, 0, `${name} overlap is still never clicked after settling`)
-    assert.equal(row.toggle.getAttribute('aria-expanded'), 'false')
-  }
-  assert.equal(overlapGroup.clicks, 0, 'the tool-marked overlap group is still ignored after real tools settle')
-  assert.equal(overlapGroup.button.getAttribute('aria-expanded'), 'false')
-  assert.equal(runtime.trackedCount, 1, 'after the owned Think settles only the still-live step group remains tracked')
-
-  // When the group closes, only the header is clicked shut; the tool inside is
-  // not tracked or clicked, and no tool state changes are required for that.
-  group.setLive(false)
-  await settle()
-  assert.equal(group.button.getAttribute('aria-expanded'), 'false')
-  assert.equal(group.clicks, 2)
-  assert.equal(innerTool.clicks, 0)
-  assert.equal(innerTool.toggle.getAttribute('aria-expanded'), 'false')
-  assert.equal(overlaps[0][1].clicks, 1)
-  assert.equal(overlaps[1][1].clicks, 0)
-  assert.equal(overlaps[2][1].clicks, 0)
-  assert.equal(overlapGroup.clicks, 0)
-  assert.equal(runtime.trackedCount, 0)
-  runtime.dispose()
-})
-
-test('auto-disclosure defers clicks and focus changes during IME composition, then rescans in one task after compositionend', async () => {
-  const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
-  const { document, makeRow, makeGroup, FakeElement, FakeMutationObserver } = makeFakeDom()
-  const settle = async () => { for (let i = 0; i < 240; i++) await Promise.resolve() }
-  const clock = 400000
-  const input = new FakeElement('textarea', {}, document)
-  document.body.append(input)
-  document.activeElement = input
-  // `deferTask` models the browser's next macrotask. Microtasks alone are not
-  // enough: real event dispatch can run them before the composer's own
-  // compositionend handlers, so this runtime must keep automatic work blocked
-  // until the explicit task is released.
-  const postEventTasks = []
-  const runPostEventTask = async () => {
-    const run = postEventTasks.shift()
-    assert.equal(typeof run, 'function', 'one post-composition task must be queued')
-    run()
-    await settle()
-  }
-  const runtime = createAutoDisclosureRuntime({
-    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => clock,
-    defer: (run) => queueMicrotask(run),
-    deferTask: (run) => { postEventTasks.push(run) },
-  })
-  await settle()
-
-  // Rows becoming active while composing are queued without any click or
-  // focus move. Even after compositionend and all microtasks have drained,
-  // the pending work stays blocked until the one-shot macrotask runs.
-  document.dispatch('compositionstart', input)
+  await flushMicrotasks()
+  const live = makeGroup({ live: true })
   const running = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
-  const freshGroup = makeGroup({ live: true, focusOnClick: true })
-  await settle()
-  assert.deepEqual([running.clicks, freshGroup.clicks], [0, 0], 'no click while composing')
-  assert.deepEqual(freshGroup.button.focusCalls, [], 'the group header is not pre-focused while composing')
-  assert.equal(input.blurCalls, 0)
-  assert.equal(document.activeElement, input)
-
-  document.dispatch('compositionend', input)
-  await settle()
-  assert.deepEqual([running.clicks, freshGroup.clicks], [0, 0], 'microtasks after compositionend must not click early')
-  assert.equal(running.toggle.getAttribute('aria-expanded'), 'false')
-  assert.equal(postEventTasks.length, 1)
-  assert.deepEqual(freshGroup.button.focusCalls, [])
-  await runPostEventTask()
+  const alreadyOpenGroup = makeGroup({ live: true })
+  alreadyOpenGroup.button.setAttribute('aria-expanded', 'true')
+  const flat = makeGroup({ live: true, flat: true })
+  runtime.setEnabled(true)
+  assert.equal(scheduled, 1, 'both kinds share one coalesced pass')
+  await flushMicrotasks()
+  assert.equal(live.clicks, 1)
+  assert.equal(live.button.getAttribute('aria-expanded'), 'true')
+  assert.equal(running.clicks, 1)
   assert.equal(running.toggle.getAttribute('aria-expanded'), 'true')
-  assert.equal(freshGroup.button.getAttribute('aria-expanded'), 'true')
-  assert.deepEqual([running.clicks, freshGroup.clicks], [1, 1])
-  assert.equal(document.activeElement, input, 'focus returns to the composer after the deferred group click')
+  assert.equal(alreadyOpenGroup.clicks, 0)
+  assert.equal(flat.clicks, 0, 'flat step groups are outside the contract')
 
-  // Already-owned items also wait to collapse; a long composition keeps them open.
-  document.dispatch('compositionstart', input)
+  live.setLive(false)
   running.root.setAttribute('data-state', 'ok')
-  freshGroup.setLive(false)
-  await settle()
-  assert.deepEqual([running.clicks, freshGroup.clicks], [1, 1], 'no collapse while composing')
-  assert.equal(running.toggle.getAttribute('aria-expanded'), 'true')
-  assert.equal(freshGroup.button.getAttribute('aria-expanded'), 'true')
-  assert.equal(document.activeElement, input)
-  document.dispatch('compositionend', input)
-  await settle()
-  assert.deepEqual([running.clicks, freshGroup.clicks], [1, 1], 'collapse also waits for the post-event task')
-  await runPostEventTask()
-  assert.deepEqual([running.clicks, freshGroup.clicks], [2, 2])
-  assert.equal(running.toggle.getAttribute('aria-expanded'), 'false')
-  assert.equal(freshGroup.button.getAttribute('aria-expanded'), 'false')
-  assert.equal(document.activeElement, input)
-
-  // A new composition before the previous end task runs makes that task stale:
-  // it must not clear the new composition's block or click the queued rows.
-  document.dispatch('compositionstart', input)
-  const beforeRestart = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
-  await settle()
-  document.dispatch('compositionend', input)
-  await settle()
-  assert.equal(postEventTasks.length, 1)
-  const staleTask = postEventTasks.shift()
-  document.dispatch('compositionstart', input)
-  const afterRestart = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
-  await settle()
-  staleTask()
-  await settle()
-  assert.deepEqual([beforeRestart.clicks, afterRestart.clicks], [0, 0], 'a stale task cannot release the new composition')
-  document.dispatch('compositionend', input)
-  await settle()
-  assert.deepEqual([beforeRestart.clicks, afterRestart.clicks], [0, 0])
-  assert.equal(postEventTasks.length, 1)
-  await runPostEventTask()
-  assert.deepEqual([beforeRestart.clicks, afterRestart.clicks], [1, 1])
-  assert.equal(document.activeElement, input)
-
-  // Disabling during a composition clears pending ownership, while passive
-  // listeners keep the real IME state. Re-enabling before compositionend must
-  // still wait for both compositionend and its task.
-  document.dispatch('compositionstart', input)
-  const resumed = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
-  await settle()
-  assert.equal(resumed.clicks, 0)
-  runtime.setEnabled(false)
-  runtime.setEnabled(true)
-  await settle()
-  assert.equal(resumed.clicks, 0, 're-enabling mid-composition does not click early')
-  assert.equal(resumed.toggle.getAttribute('aria-expanded'), 'false')
-  assert.equal(postEventTasks.length, 0)
-  document.dispatch('compositionend', input)
-  await settle()
-  assert.equal(resumed.clicks, 0)
-  await runPostEventTask()
-  assert.equal(resumed.clicks, 1)
-  assert.equal(resumed.toggle.getAttribute('aria-expanded'), 'true')
-  assert.equal(document.activeElement, input)
-  runtime.dispose()
-
-  // Exercise the default post-composition task against a real macrotask.
-  const realtime = makeFakeDom()
-  const realtimeInput = new FakeElement('textarea', {}, realtime.document)
-  realtime.document.body.append(realtimeInput)
-  realtime.document.activeElement = realtimeInput
-  const realtimeRuntime = createAutoDisclosureRuntime({
-    document: realtime.document, MutationObserver: realtime.FakeMutationObserver, enabled: true,
-  })
-  await settle()
-  realtime.document.dispatch('compositionstart', realtimeInput)
-  const realtimeRow = realtime.makeRow({ 'data-variant': 'think', 'data-state': 'running' })
-  await settle()
-  assert.equal(realtimeRow.clicks, 0)
-  realtime.document.dispatch('compositionend', realtimeInput)
-  await settle()
-  assert.equal(realtimeRow.clicks, 0, 'the default scheduler also waits beyond microtasks')
-  await new Promise((resolve) => { setTimeout(resolve, 5) })
-  await settle()
-  assert.equal(realtimeRow.clicks, 1)
-  assert.equal(realtimeRow.toggle.getAttribute('aria-expanded'), 'true')
-  assert.equal(realtime.document.activeElement, realtimeInput)
-  realtimeRuntime.dispose()
-})
-
-test('auto-disclosure respects manual choices made while the switch is off', async () => {
-  const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
-  const { document, makeRow, FakeMutationObserver } = makeFakeDom()
-  const settle = async () => { for (let i = 0; i < 240; i++) await Promise.resolve() }
-  const clock = 415000
-  const runtime = createAutoDisclosureRuntime({
-    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => clock, defer: (run) => queueMicrotask(run),
-  })
-  await settle()
-
-  // Plugin-opened row: the reader collapses it while the switch is off. It
-  // must not be reopened on re-enable nor collapsed later as plugin-owned.
-  const closedWhileOff = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
-  await settle()
-  assert.equal(closedWhileOff.toggle.getAttribute('aria-expanded'), 'true')
-  assert.equal(closedWhileOff.clicks, 1)
-  runtime.setEnabled(false)
-  closedWhileOff.toggle.click()
-  await settle()
-  assert.equal(closedWhileOff.toggle.getAttribute('aria-expanded'), 'false')
-  assert.equal(closedWhileOff.clicks, 2, 'one plugin expand + one reader click while off')
-  runtime.setEnabled(true)
-  await settle()
-  assert.equal(closedWhileOff.toggle.getAttribute('aria-expanded'), 'false', 're-enabling does not reopen a row the reader closed while off')
-  assert.equal(closedWhileOff.clicks, 2)
-  closedWhileOff.root.setAttribute('data-state', 'ok')
-  await settle()
-  assert.equal(closedWhileOff.toggle.getAttribute('aria-expanded'), 'false')
-  assert.equal(closedWhileOff.clicks, 2)
-
-  // Reader closes then reopens a plugin-opened row while off: on re-enable it
-  // is open by the reader's choice and must not be auto-collapsed at settle.
-  const reopenedWhileOff = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
-  await settle()
-  assert.equal(reopenedWhileOff.toggle.getAttribute('aria-expanded'), 'true')
-  runtime.setEnabled(false)
-  reopenedWhileOff.toggle.click()
-  reopenedWhileOff.toggle.click()
-  await settle()
-  assert.equal(reopenedWhileOff.toggle.getAttribute('aria-expanded'), 'true')
-  assert.equal(reopenedWhileOff.clicks, 3)
-  runtime.setEnabled(true)
-  await settle()
-  reopenedWhileOff.root.setAttribute('data-state', 'ok')
-  await settle()
-  assert.equal(reopenedWhileOff.toggle.getAttribute('aria-expanded'), 'true', 'a reader-reopened row stays open after it settles')
-  assert.equal(reopenedWhileOff.clicks, 3, 'no automatic collapse click on a manually reopened row')
-
-  // A row first seen while off: the reader opens then deliberately closes it.
-  // Re-enabling must not auto-expand it again.
-  runtime.setEnabled(false)
-  const freshWhileOff = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
-  freshWhileOff.toggle.click()
-  freshWhileOff.toggle.click()
-  await settle()
-  assert.equal(freshWhileOff.toggle.getAttribute('aria-expanded'), 'false')
-  assert.equal(freshWhileOff.clicks, 2)
-  runtime.setEnabled(true)
-  await settle()
-  assert.equal(freshWhileOff.toggle.getAttribute('aria-expanded'), 'false', 'a row the reader left closed while off is not auto-expanded on re-enable')
-  assert.equal(freshWhileOff.clicks, 2)
+  await flushMicrotasks()
+  assert.equal(live.clicks, 1)
+  assert.equal(running.clicks, 1)
+  assert.equal(live.button.getAttribute('aria-expanded'), 'true', 'the plugin leaves a settled group as the host rendered it')
+  assert.equal(running.toggle.getAttribute('aria-expanded'), 'true', 'the plugin leaves a settled Think row open')
+  live.button.setAttribute('aria-expanded', 'false')
+  running.setExpanded(false)
+  await flushMicrotasks()
+  assert.equal(live.clicks, 1)
+  assert.equal(running.clicks, 1)
   runtime.dispose()
 })
 
-test('auto-disclosure keeps an expanded row or group open while keyboard focus is inside its content', async () => {
-  const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
-  const { document, makeRow, makeGroup, FakeElement, FakeMutationObserver } = makeFakeDom()
-  const settle = async () => { for (let i = 0; i < 240; i++) await Promise.resolve() }
-  const clock = 425000
-  const input = new FakeElement('textarea', {}, document)
-  document.body.append(input)
-  document.activeElement = input
-  const runtime = createAutoDisclosureRuntime({
-    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => clock, defer: (run) => queueMicrotask(run),
+test('manual clicks and keyboard activation win permanently, including choices made while the switch is off', async () => {
+  const { document, makeRow, runtime } = makeRuntime({ enabled: false })
+  await flushMicrotasks()
+  const manual = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
+  manual.toggle.click()
+  assert.equal(manual.clicks, 1, 'the reader opens the row while the switch is off')
+  manual.setExpanded(false)
+  runtime.setEnabled(true)
+  await flushMicrotasks()
+  assert.equal(manual.clicks, 1, 're-enabling honours the earlier manual choice')
+  manual.root.setAttribute('data-state', 'preparing')
+  await flushMicrotasks()
+  assert.equal(manual.clicks, 1)
+
+  const byKeyboard = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
+  document.dispatch('keydown', byKeyboard.toggle, { key: 'Enter' })
+  await flushMicrotasks()
+  assert.equal(byKeyboard.clicks, 0)
+  assert.equal(byKeyboard.toggle.getAttribute('aria-expanded'), 'false')
+
+  const unrelated = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
+  document.dispatch('click', document.body)
+  await flushMicrotasks()
+  assert.equal(unrelated.clicks, 1, 'clicks outside a candidate control are not a manual takeover')
+
+  const normal = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
+  await flushMicrotasks()
+  normal.toggle.click()
+  await flushMicrotasks()
+  assert.equal(normal.clicks, 2, 'one synthetic click plus the reader manual click')
+  assert.equal(normal.toggle.getAttribute('aria-expanded'), 'false')
+  normal.root.setAttribute('data-state', 'preparing')
+  await flushMicrotasks()
+  assert.equal(normal.clicks, 2, 'the manual click wins permanently over automatic expansion')
+  assert.equal(normal.toggle.getAttribute('aria-expanded'), 'false')
+  runtime.dispose()
+})
+
+test('switching the runtime off clears pending retries, and re-enabling scans only active collapsed candidates', async () => {
+  const { document, makeRow, runtime } = makeRuntime({ enabled: true })
+  await flushMicrotasks()
+  const partial = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
+  partial.toggle.onClick = () => { partial.clicks += 1 }
+  await flushMicrotasks()
+  assert.equal(partial.clicks, 1)
+  assert.equal(runtime.trackedCount, 1)
+  runtime.setEnabled(false)
+  assert.equal(runtime.trackedCount, 0, 'switching off releases the retry state immediately')
+  partial.root.setAttribute('data-state', 'preparing')
+  await flushMicrotasks()
+  assert.equal(partial.clicks, 1)
+
+  const mountedWhileOff = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
+  await flushMicrotasks()
+  assert.equal(mountedWhileOff.clicks, 0)
+  runtime.setEnabled(true)
+  await flushMicrotasks()
+  assert.equal(partial.clicks, 2, 'the active collapsed row gets a fresh budget after re-enabling')
+  assert.equal(mountedWhileOff.clicks, 1)
+  assert.equal(document.activeElement, document.body)
+  runtime.dispose()
+})
+
+test('tool-call markers exclude mixed overlaps at collection and release a tracked row added later', async () => {
+  const { makeRow, makeGroup, runtime, clock } = makeRuntime({ enabled: true })
+  await flushMicrotasks()
+  const toolThink = makeRow({ 'data-variant': 'think', 'data-state': 'running', 'data-tool': '' })
+  const sampleThink = makeRow({ 'data-variant': 'think', 'data-state': 'running', 'data-sample': '' })
+  const programThink = makeRow({ 'data-variant': 'think', 'data-state': 'running', 'data-program-call': '' })
+  const toolGroup = makeGroup({ live: true })
+  toolGroup.root.setAttribute('data-program-call', '')
+  await flushMicrotasks()
+  for (const item of [toolThink, sampleThink, programThink, toolGroup]) {
+    assert.equal(item.clicks, 0)
+    assert.equal(item.toggle?.getAttribute('aria-expanded') ?? item.button.getAttribute('aria-expanded'), 'false')
+  }
+  assert.equal(runtime.trackedCount, 0)
+
+  const victim = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
+  victim.toggle.onClick = () => { victim.clicks += 1 }
+  await flushMicrotasks()
+  assert.equal(victim.clicks, 1)
+  assert.equal(runtime.trackedCount, 1)
+  victim.root.setAttribute('data-tool', '')
+  await flushMicrotasks()
+  assert.equal(runtime.trackedCount, 0, 'a tool marker added to a tracked row releases it at once')
+  clock.now += 5000
+  victim.root.setAttribute('data-state', 'preparing')
+  await flushMicrotasks()
+  assert.equal(victim.clicks, 1, 'an overlap carrying a tool marker is never clicked again')
+  runtime.dispose()
+})
+
+test('losing a candidate or control contract releases tracked rows immediately', async () => {
+  const { makeRow, makeGroup, runtime } = makeRuntime({ enabled: true })
+  await flushMicrotasks()
+  const think = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
+  think.toggle.onClick = () => { think.clicks += 1 }
+  const group = makeGroup({ live: true })
+  group.button.onClick = () => { group.clicks += 1 }
+  const malformed = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
+  malformed.toggle.setAttribute('aria-expanded', 'maybe')
+  await flushMicrotasks()
+  assert.equal(think.clicks, 1)
+  assert.equal(group.clicks, 1)
+  assert.equal(malformed.clicks, 0)
+  assert.equal(runtime.trackedCount, 2)
+
+  think.root.removeAttribute('data-variant')
+  group.root.setAttribute('data-group-expanded-mode', '')
+  await flushMicrotasks()
+  assert.equal(runtime.trackedCount, 0)
+  think.root.setAttribute('data-state', 'ok')
+  think.root.setAttribute('data-variant', 'think')
+  group.setLive(false)
+  group.root.removeAttribute('data-group-expanded-mode')
+  await flushMicrotasks()
+  assert.equal(think.clicks, 1)
+  assert.equal(group.clicks, 1)
+  assert.equal(think.toggle.getAttribute('aria-expanded'), 'false')
+  assert.equal(group.button.getAttribute('aria-expanded'), 'false')
+  assert.equal(malformed.toggle.getAttribute('aria-expanded'), 'maybe')
+  runtime.dispose()
+})
+
+test('removing a row or a whole detached wrapper releases its tracked state', async () => {
+  const { document, makeRow, FakeElement, runtime } = makeRuntime({ enabled: false })
+  const wrapper = new FakeElement('div', {}, document)
+  document.body.append(wrapper)
+  const wrapped = makeRow({ 'data-variant': 'think', 'data-state': 'running' }, { parent: wrapper })
+  wrapped.toggle.onClick = () => { wrapped.clicks += 1 }
+  const direct = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
+  direct.toggle.onClick = () => { direct.clicks += 1 }
+  runtime.setEnabled(true)
+  await flushMicrotasks()
+  assert.equal(wrapped.clicks, 1)
+  assert.equal(direct.clicks, 1)
+  assert.equal(runtime.trackedCount, 2)
+  document.body.removeChild(direct.root)
+  await flushMicrotasks()
+  assert.equal(runtime.trackedCount, 1, 'the direct removal releases only its own row')
+  document.body.removeChild(wrapper)
+  await flushMicrotasks()
+  assert.equal(runtime.trackedCount, 0, 'the removed wrapper releases its tracked descendant without a flush')
+  wrapped.root.setAttribute('data-state', 'preparing')
+  direct.root.setAttribute('data-state', 'preparing')
+  await flushMicrotasks()
+  assert.equal(wrapped.clicks, 1)
+  assert.equal(direct.clicks, 1)
+  runtime.dispose()
+})
+
+test('Think rows are not pre-focused; automatic clicks restore reading focus after host focus moves or throws', async () => {
+  const { document, makeRow, FakeElement, runtime } = makeRuntime({ enabled: false })
+  const reader = new FakeElement('button', {}, document)
+  document.body.append(reader)
+  reader.focus()
+  runtime.setEnabled(true)
+  await flushMicrotasks()
+
+  const plain = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
+  await flushMicrotasks()
+  assert.equal(plain.clicks, 1)
+  assert.deepEqual(plain.toggle.focusCalls, [], 'a plain Think control is never pre-focused')
+  assert.equal(document.activeElement, reader)
+
+  const moving = makeRow({ 'data-variant': 'think', 'data-state': 'running' }, { focusOnClick: true })
+  await flushMicrotasks()
+  assert.equal(moving.clicks, 1)
+  assert.equal(moving.toggle.focusCalls.length, 1, 'only the host handler focused it')
+  assert.equal(moving.toggle.scrollCalls, 1)
+  assert.equal(document.activeElement, reader, 'the previous reading focus is restored')
+
+  const throwing = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
+  throwing.toggle.onClick = () => {
+    throwing.clicks += 1
+    throwing.toggle.focus()
+    throw new Error('host handler failed after taking focus')
+  }
+  await flushMicrotasks()
+  assert.equal(throwing.clicks, 1)
+  assert.equal(throwing.toggle.getAttribute('aria-expanded'), 'false')
+  assert.equal(document.activeElement, reader, 'restoration still runs in finally after the host throws')
+  assert.equal(runtime.trackedCount, 0, 'a throwing click did not dispatch, so no retry state remains')
+  runtime.dispose()
+})
+
+test('step-group headers are pre-focused without scrolling and focus is restored even if the host handler throws', async () => {
+  const { document, makeGroup, FakeElement, runtime } = makeRuntime({ enabled: false })
+  const reader = new FakeElement('button', {}, document)
+  document.body.append(reader)
+  reader.focus()
+  runtime.setEnabled(true)
+  await flushMicrotasks()
+
+  const group = makeGroup({ live: true, focusOnClick: true })
+  await flushMicrotasks()
+  assert.equal(group.clicks, 1)
+  assert.equal(group.button.getAttribute('aria-expanded'), 'true')
+  assert.equal(group.button.scrollCalls, 0, 'pre-focus makes the host unconditional focus() a no-scroll no-op')
+  assert.equal(group.button.focusCalls.length, 2)
+  assert.deepEqual(group.button.focusCalls[0], { preventScroll: true }, 'only the pre-focus asks for preventScroll')
+  assert.equal(document.activeElement, reader)
+
+  reader.focus()
+  const broken = makeGroup({ live: true })
+  broken.button.onClick = () => {
+    broken.clicks += 1
+    broken.button.focus()
+    throw new Error('group handler failed after taking focus')
+  }
+  await flushMicrotasks()
+  assert.equal(broken.clicks, 1)
+  assert.equal(broken.button.scrollCalls, 0, 'even a throwing handler never scrolls the pre-focused header')
+  assert.equal(document.activeElement, reader, 'focus restoration runs in finally')
+  assert.equal(runtime.trackedCount, 0)
+  runtime.dispose()
+})
+
+test('IME composition defers automatic clicks until one macrotask after compositionend; stale tasks are ignored', async () => {
+  const tasks = []
+  const { document, makeRow, makeGroup, FakeElement, runtime } = makeRuntime({
+    enabled: true,
+    deferTask: (run) => tasks.push(run),
   })
-  await settle()
+  await flushMicrotasks()
+  const reader = new FakeElement('button', {}, document)
+  document.body.append(reader)
+  reader.focus()
+  document.dispatch('compositionstart', document.body)
   const row = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
   const group = makeGroup({ live: true, focusOnClick: true })
-  await settle()
-  assert.equal(row.toggle.getAttribute('aria-expanded'), 'true')
-  assert.equal(group.button.getAttribute('aria-expanded'), 'true')
-
-  // The reader tabbed into a control inside the open body without clicking
-  // or pressing a key on the disclosure header: no touched flag yet.
-  const rowBodyButton = new FakeElement('button', {}, document)
-  row.root.children[0].append(rowBodyButton)
-  rowBodyButton.focus()
-  assert.equal(document.activeElement, rowBodyButton)
-  row.root.setAttribute('data-state', 'ok')
-  await settle()
-  assert.equal(row.toggle.getAttribute('aria-expanded'), 'true', 'the row is not collapsed out from under keyboard focus')
-  assert.equal(row.clicks, 1, 'the plugin issues no collapse click while focus is in the body')
-  assert.equal(document.activeElement, rowBodyButton, 'the focused body control stays focused')
-  assert.equal(runtime.trackedCount, 1, 'the finished row is released from tracked; only the live group remains')
-
-  const groupBodyButton = new FakeElement('button', {}, document)
-  group.root.append(groupBodyButton)
-  groupBodyButton.focus()
-  assert.equal(document.activeElement, groupBodyButton)
-  group.setLive(false)
-  await settle()
-  assert.equal(group.button.getAttribute('aria-expanded'), 'true', 'the group is not collapsed out from under keyboard focus')
+  reader.focus()
+  await flushMicrotasks()
+  assert.equal(row.clicks, 0)
+  assert.equal(group.clicks, 0)
+  assert.equal(tasks.length, 0)
+  document.dispatch('compositionend', document.body)
+  await flushMicrotasks()
+  assert.equal(tasks.length, 1)
+  assert.equal(row.clicks, 0, 'microtasks alone must not run the pending click after compositionend')
+  assert.equal(group.clicks, 0)
+  assert.equal(document.activeElement, reader)
+  tasks.shift()()
+  await flushMicrotasks()
+  assert.equal(row.clicks, 1)
   assert.equal(group.clicks, 1)
-  assert.equal(document.activeElement, groupBodyButton)
-  assert.equal(runtime.trackedCount, 0)
+  assert.equal(document.activeElement, reader)
 
-  // A later manual header click still belongs to the reader (and closes it).
-  row.toggle.click()
-  await settle()
-  assert.equal(row.toggle.getAttribute('aria-expanded'), 'false')
-  assert.equal(row.clicks, 2)
   runtime.dispose()
+  const second = makeRuntime({ enabled: true, deferTask: (run) => tasks.push(run) })
+  await flushMicrotasks()
+  const stale = second.makeRow({ 'data-variant': 'think', 'data-state': 'running' })
+  second.document.dispatch('compositionstart', second.document.body)
+  await flushMicrotasks()
+  second.document.dispatch('compositionend', second.document.body)
+  assert.equal(tasks.length, 1)
+  const oldTask = tasks.shift()
+  second.document.dispatch('compositionstart', second.document.body)
+  oldTask()
+  await flushMicrotasks()
+  assert.equal(stale.clicks, 0, 'a new composition invalidates the earlier completion task')
+  second.document.dispatch('compositionend', second.document.body)
+  assert.equal(tasks.length, 1)
+  tasks.shift()()
+  await flushMicrotasks()
+  assert.equal(stale.clicks, 1)
+  second.runtime.dispose()
 })
 
-test('auto-disclosure releases tracked rows on removal-only mutations, including whole detached wrappers', async () => {
-  const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
-  const { document, makeRow, FakeElement, FakeMutationObserver } = makeFakeDom()
-  const settle = async () => { for (let i = 0; i < 240; i++) await Promise.resolve() }
-  const clock = 450000
-  const runtime = createAutoDisclosureRuntime({
-    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => clock, defer: (run) => queueMicrotask(run),
-  })
-  await settle()
-  assert.equal(runtime.trackedCount, 0)
-
-  // Finished history never gets a strong tracked entry in the first place.
-  const history = makeRow({ 'data-variant': 'think', 'data-state': 'ok' })
-  history.setExpanded(true)
-  await settle()
-  assert.equal(history.clicks, 0)
-  assert.equal(runtime.trackedCount, 0, 'settled historical rows never enter the tracked Map')
-
-  // Rows mounted inside a wrapper: the removal batch adds no candidate node,
-  // so only the removedNodes path can release the strong tracked entries.
-  const wrapper = new FakeElement('div', {}, document)
-  const think = makeRow({ 'data-variant': 'think', 'data-state': 'running' }, { parent: wrapper })
-  const secondThink = makeRow({ 'data-variant': 'think', 'data-state': 'running' }, { parent: wrapper })
-  document.body.append(wrapper)
-  await settle()
-  assert.equal(runtime.trackedCount, 2)
-  assert.equal(think.toggle.getAttribute('aria-expanded'), 'true')
-  assert.equal(secondThink.toggle.getAttribute('aria-expanded'), 'true')
-  document.body.removeChild(wrapper)
-  await settle()
-  assert.equal(runtime.trackedCount, 0, 'removing the wrapper drops both tracked descendants immediately')
-
-  // A tracked candidate removed as the root of the removal batch is dropped too.
-  const direct = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
-  await settle()
-  assert.equal(runtime.trackedCount, 1)
-  document.body.removeChild(direct.root)
-  await settle()
-  assert.equal(runtime.trackedCount, 0)
-
-  // A running row is tracked only while it needs ownership; the successful
-  // automatic collapse releases it as well.
-  const ephemeral = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
-  await settle()
-  assert.equal(runtime.trackedCount, 1)
-  ephemeral.root.setAttribute('data-state', 'ok')
-  await settle()
-  assert.equal(ephemeral.toggle.getAttribute('aria-expanded'), 'false')
-  assert.equal(ephemeral.clicks, 2)
-  assert.equal(runtime.trackedCount, 0, 'a settled and collapsed row is released from tracked')
-
-  const last = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
-  await settle()
-  assert.equal(runtime.trackedCount, 1)
-  runtime.dispose()
-  assert.equal(runtime.trackedCount, 0, 'dispose still clears everything')
-})
-
-test('late host commits keep ownership, collapse retries are throttled and capped, and a reset releases tracked state', async () => {
-  const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
-  const { document, makeRow, FakeMutationObserver } = makeFakeDom()
-  const settle = async () => { for (let i = 0; i < 240; i++) await Promise.resolve() }
-  let clock = 800000
+test('the default IME completion uses a real browser macrotask, not a promise microtask', async () => {
+  const { document, makeRow, runtime } = makeRuntime({ enabled: true })
+  await flushMicrotasks()
+  document.dispatch('compositionstart', document.body)
   const row = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
-  // React may commit the aria attribute later than the click handler returns.
-  // This handler only records the dispatched click; the test commits the state.
-  row.toggle.onClick = () => { row.clicks += 1 }
-  const runtime = createAutoDisclosureRuntime({
-    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => clock,
-    defer: (run) => queueMicrotask(run),
-  })
-  await settle()
-  assert.deepEqual([row.clicks, row.toggle.getAttribute('aria-expanded')], [1, 'false'])
-  assert.equal(runtime.trackedCount, 1, 'the pending expansion keeps ownership until the host commits')
-
-  row.toggle.setAttribute('aria-expanded', 'true')
-  await settle()
-  assert.equal(runtime.trackedCount, 1, 'the late expansion commit confirms ownership')
-  row.root.setAttribute('data-state', 'ok')
-  await settle()
-  assert.deepEqual([row.clicks, row.toggle.getAttribute('aria-expanded')], [2, 'true'])
-  assert.equal(runtime.trackedCount, 1, 'the uncommitted collapse remains owned')
-
-  // Inside the one-second same-action window, host mutations do not retry.
-  clock += 500
-  row.root.setAttribute('data-expanded', '')
-  await settle()
-  assert.equal(row.clicks, 2)
-  // After the window, each new settling mutation permits another bounded attempt.
-  clock += 600
-  row.root.setAttribute('data-state', 'error')
-  await settle()
-  assert.equal(row.clicks, 3)
-  clock += 1000
-  row.root.setAttribute('data-state', 'stopped')
-  await settle()
-  assert.equal(row.clicks, 4)
-  assert.equal(runtime.trackedCount, 0, 'the final unconfirmed collapse attempt releases ownership')
-  clock += 500
-  row.root.setAttribute('data-state', 'ok')
-  await settle()
-  assert.equal(row.clicks, 4, 'no fourth collapse attempt within the cooldown')
-  clock += 5000
-  row.root.setAttribute('data-state', 'error')
-  await settle()
-  assert.equal(row.clicks, 4, 'three collapse attempts exhaust the retry budget')
-
-  row.toggle.setAttribute('aria-expanded', 'false')
-  await settle()
-  assert.deepEqual([row.clicks, runtime.trackedCount], [4, 0], 'the late collapse commit releases ownership')
-  runtime.dispose()
-})
-
-test('an ignored expansion is bounded across mutations, forgotten weakly, and never becomes owned by a late commit', async () => {
-  const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
-  const { document, makeRow, FakeMutationObserver } = makeFakeDom()
-  const settle = async () => { for (let i = 0; i < 240; i++) await Promise.resolve() }
-  let clock = 900000
-  const row = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
-  row.toggle.onClick = () => { row.clicks += 1 }
-  const runtime = createAutoDisclosureRuntime({
-    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => clock,
-    defer: (run) => queueMicrotask(run),
-  })
-  await settle()
-  assert.deepEqual([row.clicks, runtime.trackedCount], [1, 1])
-  clock += 1000
-  row.root.setAttribute('data-state', 'preparing')
-  await settle()
-  assert.deepEqual([row.clicks, runtime.trackedCount], [2, 1])
-  clock += 1000
-  row.root.setAttribute('data-state', 'running')
-  await settle()
-  assert.deepEqual([row.clicks, runtime.trackedCount], [3, 0], 'the third ignored attempt is terminal')
-  clock += 10000
-  row.root.setAttribute('data-state', 'preparing')
-  row.root.setAttribute('data-state', 'running')
-  await settle()
-  assert.equal(row.clicks, 3, 'later mutations do not start a fresh retry cycle')
-
-  // A host commit arriving after the budget is gone cannot manufacture ownership.
-  row.toggle.setAttribute('aria-expanded', 'true')
-  row.root.setAttribute('data-state', 'ok')
-  await settle()
-  assert.deepEqual([row.clicks, runtime.trackedCount], [3, 0])
+  await flushMicrotasks()
+  assert.equal(row.clicks, 0)
+  document.dispatch('compositionend', document.body)
+  await flushMicrotasks()
+  assert.equal(row.clicks, 0, 'compositionend itself has not executed the click')
+  await new Promise((resolve) => setTimeout(resolve, 5))
+  await flushMicrotasks()
+  assert.equal(row.clicks, 1)
   assert.equal(row.toggle.getAttribute('aria-expanded'), 'true')
   runtime.dispose()
 })
 
-test('losing the candidate, Think or group contract releases tracked ownership immediately', async () => {
-  const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
-  const { document, makeRow, makeGroup, FakeMutationObserver } = makeFakeDom()
-  const settle = async () => { for (let i = 0; i < 240; i++) await Promise.resolve() }
-  let clock = 950000
-  const runtime = createAutoDisclosureRuntime({
-    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => clock,
-    defer: (run) => queueMicrotask(run),
-  })
-  await settle()
-
-  const markedTool = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
-  const losesState = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
-  const losesControl = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
-  const flatGroup = makeGroup({ live: true })
-  await settle()
-  assert.equal(runtime.trackedCount, 4)
-  assert.deepEqual([markedTool, losesState, losesControl, flatGroup].map((item) => item.clicks), [1, 1, 1, 1])
-
-  // A later tool marker, a missing state or an unreadable control each veto
-  // the row; a live group that becomes flat is no longer a candidate.
-  markedTool.root.setAttribute('data-tool', 'write')
-  losesState.root.removeAttribute('data-state')
-  losesControl.toggle.setAttribute('aria-expanded', 'mixed')
-  flatGroup.root.setAttribute('data-group-expanded-mode', '')
-  await settle()
-  assert.equal(runtime.trackedCount, 0)
-  for (const row of [markedTool, losesState, losesControl]) row.root.setAttribute('data-state', 'ok')
-  flatGroup.setLive(false)
-  await settle()
-  assert.deepEqual(
-    [markedTool, losesState, losesControl, flatGroup].map((item) => item.clicks),
-    [1, 1, 1, 1],
-    'released rows are never clicked again as owned items',
-  )
-  runtime.dispose()
-})
-
-test('focus is restored when a group header handler throws after taking focus', async () => {
-  const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
-  const { document, makeGroup, FakeElement, FakeMutationObserver } = makeFakeDom()
-  const settle = async () => { for (let i = 0; i < 240; i++) await Promise.resolve() }
-  const input = new FakeElement('textarea', {}, document)
-  document.body.append(input)
-  document.activeElement = input
-  const group = makeGroup({ live: true, focusOnClick: false })
-  let hostCalls = 0
-  group.button.onClick = () => {
-    hostCalls += 1
-    group.button.focus()
-    throw new Error('host handler failed after moving focus')
-  }
-  const runtime = createAutoDisclosureRuntime({
-    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => 990000,
-    defer: (run) => queueMicrotask(run),
-  })
-  await settle()
-  assert.equal(hostCalls, 1)
-  assert.equal(document.activeElement, input, 'the composer receives focus back despite the host exception')
-  assert.equal(runtime.trackedCount, 0, 'a failed click is never recorded as ownership')
-  runtime.dispose()
-})
-
-test('the native preference gate shares one subscription and re-reads snapshots changed while nobody listened', () => {
-  const { autoDisclosureNativeGate } = loadBundle({ hasDocument: false }).plugin.__internals
-  let snapshot = { status: 'loading', value: undefined }
-  let nativeSubscriptions = 0
-  let nativeUnsubscriptions = 0
-  const nativeListeners = new Set()
-  const gate = autoDisclosureNativeGate({
-    get: (namespace) => {
-      assert.equal(namespace, 'ui-chat')
-      return {
-        getSnapshot: () => snapshot,
-        subscribe(listener) {
-          nativeSubscriptions += 1
-          nativeListeners.add(listener)
-          return () => {
-            nativeUnsubscriptions += 1
-            nativeListeners.delete(listener)
-          }
-        },
-      }
-    },
-  })
-  const emit = (next) => {
-    snapshot = next
-    for (const listener of [...nativeListeners]) listener()
-  }
-  let first = 0
-  let second = 0
-  const offFirst = gate.subscribe(() => { first += 1 })
-  const offSecond = gate.subscribe(() => { second += 1 })
-  assert.equal(nativeSubscriptions, 1, 'both listeners share one native ConfigForm subscription')
-  assert.equal(gate.collapseAllowed(), false)
-
-  emit({ status: 'ready', value: { transcriptView: 'detailed', collapseTiming: 'completion' } })
-  emit({ status: 'ready', value: { transcriptView: 'compact', collapseTiming: 'completion' } })
-  assert.deepEqual([first, second], [1, 1], 'only a change in effective permission notifies')
-  emit({ status: 'ready', value: { transcriptView: 'verbose', collapseTiming: 'completion' } })
-  assert.deepEqual([first, second], [2, 2])
-  offFirst()
-  offFirst()
-  assert.equal(nativeUnsubscriptions, 0, 'one remaining listener keeps the native subscription')
-  emit({ status: 'ready', value: { transcriptView: 'detailed', collapseTiming: 'completion' } })
-  assert.deepEqual([first, second], [2, 3], 'a removed listener is not called again')
-  offSecond()
-  assert.equal(nativeUnsubscriptions, 1)
-  assert.equal(nativeListeners.size, 0)
-
-  // Gap 1 (allowed -> denied): ConfigForm emits nothing without listeners.
-  snapshot = { status: 'ready', value: { transcriptView: 'verbose', collapseTiming: 'completion' } }
-  let third = 0
-  const offThird = gate.subscribe(() => { third += 1 })
-  assert.equal(nativeSubscriptions, 2, 'a later listener reconnects the native subscription')
-  assert.equal(gate.collapseAllowed(), false, 're-subscribing re-reads the now restrictive snapshot')
-  assert.equal(third, 1, 'the new subscriber is notified of the effective change it missed')
-  emit({ status: 'ready', value: { transcriptView: 'detailed', collapseTiming: 'completion' } })
-  assert.equal(gate.collapseAllowed(), true)
-  assert.equal(third, 2)
-  offThird()
-  assert.equal(nativeUnsubscriptions, 2)
-  assert.equal(nativeListeners.size, 0)
-
-  // Gap 2 (allowed -> denied to next-input), then Gap 3 (denied -> allowed).
-  snapshot = { status: 'ready', value: { transcriptView: 'detailed', collapseTiming: 'next-input' } }
-  let fourth = 0
-  const offFourth = gate.subscribe(() => { fourth += 1 })
-  assert.equal(nativeSubscriptions, 3)
-  assert.equal(gate.collapseAllowed(), false)
-  assert.equal(fourth, 1)
-  offFourth()
-  assert.equal(nativeUnsubscriptions, 3)
-  assert.equal(nativeListeners.size, 0)
-
-  snapshot = { status: 'ready', value: { transcriptView: 'detailed', collapseTiming: 'completion' } }
-  let fifth = 0
-  const offFifth = gate.subscribe(() => { fifth += 1 })
-  assert.equal(nativeSubscriptions, 4)
-  assert.equal(gate.collapseAllowed(), true)
-  assert.equal(fifth, 1)
-  offFifth()
-  assert.equal(nativeUnsubscriptions, 4)
-  assert.equal(nativeListeners.size, 0)
-})
-
-test('the runtime is inert without a document or observer and exposes a safe cleanup', () => {
+test('the runtime is inert without a document or observer and disposes safely', () => {
   const { createAutoDisclosureRuntime, startAutoDisclosure } = loadBundle({ hasDocument: false }).plugin.__internals
   for (const env of [
     { enabled: true, document: null, MutationObserver: null },
@@ -2900,15 +1697,13 @@ test('the runtime is inert without a document or observer and exposes a safe cle
     assert.doesNotThrow(() => { runtime = createAutoDisclosureRuntime(env) })
     assert.equal(runtime.trackedCount, 0)
     assert.doesNotThrow(() => runtime.setEnabled(true))
-    assert.doesNotThrow(() => runtime.refresh())
     assert.doesNotThrow(() => runtime.dispose())
     assert.doesNotThrow(() => runtime.dispose())
   }
-  const dispose = startAutoDisclosure({ configForms: null, document: null })
+  const dispose = startAutoDisclosure({ document: null })
   assert.doesNotThrow(() => dispose())
   assert.doesNotThrow(() => dispose())
 })
-
 /** Balanced object literal starting at the first `{` after `marker`. */
 function blockRange(text, marker) {
   const start = text.indexOf(marker)

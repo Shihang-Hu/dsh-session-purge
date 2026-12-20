@@ -2761,3 +2761,1020 @@ test('a per-file size-limit failure is bilingual and isolated while healthy logs
   assert.deepEqual((await readdir(dir)).filter((name) => name.includes('dsh-session-purge')), [], 'no backup or staging left for either file')
   await rm(dir, { recursive: true, force: true })
 })
+
+/** fs/promises io seam that records every writeFile call (data copied). */
+async function recordingIo() {
+  const fsp = await import('node:fs/promises')
+  const writes = []
+  return {
+    writes,
+    io: {
+      readFile: (path, ...args) => fsp.readFile(path, ...args),
+      writeFile: (path, data, options) => {
+        writes.push({ path, data: Buffer.from(data), length: data.length, flag: options?.flag, mode: options?.mode })
+        return fsp.writeFile(path, data, options)
+      },
+      rename: (from, to) => fsp.rename(from, to),
+      rm: (path, options) => fsp.rm(path, options),
+    },
+  }
+}
+
+// --- 0.5.47 review regressions: cross-frame-only secret, bounded JSONL lines,
+// --- hard staging write chunks, exact output cap followed by empty frames ---
+
+test('the per-line byte cap default is exported for tests and is well below the whole-log output cap', () => {
+  assert.equal(core.REDACT_MAX_LINE_BYTES, 8 * 1024 * 1024)
+  assert.ok(core.REDACT_MAX_LINE_BYTES > 0)
+  assert.ok(core.REDACT_MAX_LINE_BYTES < core.REDACT_MAX_OUTPUT_BYTES)
+  assert.ok(core.REDACT_MAX_LINE_BYTES <= core.REDACT_MAX_FRAME_BYTES)
+})
+
+test('a cross-frame-only secret with no per-frame replacement is refused with the bilingual 500 error and leaves the log untouched', async (t) => {
+  const zlib = await import('node:zlib')
+  if (typeof zlib.zstdCompressSync !== 'function' || typeof zlib.zstdDecompressSync !== 'function') {
+    t.skip('runtime has no zstd support')
+    return
+  }
+  const dir = sessionDir(LONE)
+  await rm(dir, { recursive: true, force: true })
+  await mkdir(dir, { recursive: true })
+  const logFile = join(dir, 'session.v4.jsonl.zstd')
+  const splitSecret = 'abcdefghij'
+  // The ONLY occurrence of the secret straddles two frames: the per-frame
+  // regex sees no complete secret in either frame, while the global watcher
+  // sees the split value across the boundary.
+  const frames = [
+    '{"n":1,"t":"abcde',
+    'fghij"}\n',
+  ].map((piece) => zlib.zstdCompressSync(Buffer.from(piece, 'utf8')))
+  const original = Buffer.concat(frames)
+  await writeFile(logFile, original)
+  const { io, writes } = await recordingIo()
+  await assert.rejects(
+    () => core.redactLogFile(logFile, { secrets: [splitSecret], prefixes: [] }, io),
+    (error) => {
+      assert.equal(error.status, 500)
+      assert.match(error.message, /脱敏后仍检测到敏感值，已放弃/)
+      assert.match(error.messageEn, /A sensitive value is still present after redaction; abandoned/)
+      assert.doesNotMatch(error.messageEn, /[\u4e00-\u9fff]/)
+      assert.ok(error.message.includes(logFile))
+      return true
+    },
+  )
+  assert.deepEqual(writes, [], 'no backup or staging write was attempted')
+  assert.deepEqual(await readFile(logFile), original, 'the original bytes (including the secret) stay untouched')
+  assert.deepEqual((await readdir(dir)).filter((name) => name.includes('dsh-session-purge')), [], 'no backup/staging residue')
+})
+
+test('a normal log with no matching secret still returns an unchanged entry without any write', async (t) => {
+  const zlib = await import('node:zlib')
+  if (typeof zlib.zstdCompressSync !== 'function' || typeof zlib.zstdDecompressSync !== 'function') {
+    t.skip('runtime has no zstd support')
+    return
+  }
+  const dir = sessionDir(LONE)
+  await rm(dir, { recursive: true, force: true })
+  await mkdir(dir, { recursive: true })
+  const logFile = join(dir, 'session.v4.jsonl.zstd')
+  const frames = [
+    `${JSON.stringify({ n: 1, t: 'plain text' })}\n`,
+    `${JSON.stringify({ n: 2, t: 'nothing sensitive here' })}\n`,
+  ].map((piece) => zlib.zstdCompressSync(Buffer.from(piece, 'utf8')))
+  const original = Buffer.concat(frames)
+  await writeFile(logFile, original)
+  const { io, writes } = await recordingIo()
+  const entry = await core.redactLogFile(logFile, { secrets: ['never-present-secret'], prefixes: [] }, io)
+  assert.equal(entry.changed, false)
+  assert.deepEqual(entry.replacements, {})
+  assert.equal(entry.frames, 2)
+  assert.equal(entry.bytesBefore, original.length)
+  assert.equal(entry.bytesAfter, original.length)
+  assert.equal(entry.backupResidual, undefined)
+  assert.deepEqual(writes, [], 'an unchanged log writes no backup or staging file')
+  assert.deepEqual(await readFile(logFile), original)
+  assert.deepEqual((await readdir(dir)).filter((name) => name.includes('dsh-session-purge')), [])
+})
+
+test('a cross-frame JSON line over the per-line byte cap is refused with a bilingual 413 before it is joined or parsed', async (t) => {
+  const zlib = await import('node:zlib')
+  if (typeof zlib.zstdCompressSync !== 'function' || typeof zlib.zstdDecompressSync !== 'function') {
+    t.skip('runtime has no zstd support')
+    return
+  }
+  const dir = sessionDir(LONE)
+  await rm(dir, { recursive: true, force: true })
+  await mkdir(dir, { recursive: true })
+  const logFile = join(dir, 'session.v4.jsonl.zstd')
+  const secret = 'line-cap-secret-0123456789'
+  const marker = 'line-cap-marker-xyz'
+  const limit = 256
+  const line = `${JSON.stringify({ n: 1, t: `${marker} ${secret} ${'x'.repeat(400)}` })}\n`
+  assert.ok(Buffer.byteLength(line, 'utf8') > limit, 'fixture precondition: the single line exceeds the injected cap')
+  const step = Math.ceil(line.length / 4)
+  const pieces = Array.from({ length: 4 }, (_, i) => line.slice(i * step, (i + 1) * step)).filter((piece) => piece.length > 0)
+  assert.ok(pieces.length >= 4, 'the long line spans several frames')
+  assert.equal(pieces.join(''), line)
+  const frames = pieces.map((piece) => zlib.zstdCompressSync(Buffer.from(piece, 'utf8')))
+  const original = Buffer.concat(frames)
+  await writeFile(logFile, original)
+  const { io, writes } = await recordingIo()
+  const originalParse = JSON.parse
+  const parsedLengths = []
+  JSON.parse = function (text, reviver) {
+    if (typeof text === 'string' && text.includes(marker)) parsedLengths.push(Buffer.byteLength(text, 'utf8'))
+    return originalParse.call(this, text, reviver)
+  }
+  try {
+    await assert.rejects(
+      () => core.redactLogFile(logFile, { secrets: [secret], prefixes: [] }, io, { limits: { maxLineBytes: limit } }),
+      (error) => {
+        assert.equal(error.status, 413)
+        assert.match(error.message, /日志中存在超过脱敏单行上限的长行/)
+        assert.match(error.message, new RegExp(`上限 ${limit} 字节`))
+        assert.match(error.messageEn, /A log line exceeds the redaction per-line limit/)
+        assert.match(error.messageEn, new RegExp(`limit ${limit} bytes`))
+        assert.match(error.messageEn, /untouched/)
+        assert.doesNotMatch(error.messageEn, /[\u4e00-\u9fff]/)
+        return true
+      },
+    )
+  } finally {
+    JSON.parse = originalParse
+  }
+  assert.deepEqual(parsedLengths, [], 'the over-limit line never reached JSON.parse')
+  assert.deepEqual(writes, [], 'no backup or staging write was attempted')
+  assert.deepEqual(await readFile(logFile), original, 'the original bytes are untouched')
+  assert.deepEqual((await readdir(dir)).filter((name) => name.includes('dsh-session-purge')), [], 'no backup/staging residue')
+
+  // The same 413 is recorded per file (bilingual error/errorEn) by the
+  // session entry point instead of aborting the request.
+  const report = await core.redactSession(makeCtx({}), HOME, LONE, { secrets: [secret] }, { limits: { maxLineBytes: limit } })
+  assert.equal(report.failures, 1)
+  assert.equal(report.changedFiles, 0)
+  assert.equal(report.totalReplacements, 0)
+  assert.match(report.files[0].error, /单行上限/)
+  assert.match(report.files[0].errorEn, /per-line limit/)
+  assert.doesNotMatch(report.files[0].errorEn, /[\u4e00-\u9fff]/)
+  assert.deepEqual(await readFile(logFile), original)
+  assert.deepEqual((await readdir(dir)).filter((name) => name.includes('dsh-session-purge')), [])
+})
+
+test('redaction growth that pushes a line over the per-line cap is refused with a bilingual 413 and leaves the log untouched', async (t) => {
+  const zlib = await import('node:zlib')
+  if (typeof zlib.zstdCompressSync !== 'function' || typeof zlib.zstdDecompressSync !== 'function') {
+    t.skip('runtime has no zstd support')
+    return
+  }
+  const dir = sessionDir(LONE)
+  await rm(dir, { recursive: true, force: true })
+  await mkdir(dir, { recursive: true })
+  const logFile = join(dir, 'session.v4.jsonl.zstd')
+  const secret = 'abcdef' // 6 chars -> mask is 20 chars (+14 bytes per hit)
+  const mask = `[REDACTED:${secret.slice(0, 4)}…len${secret.length}]`
+  const marker = 'after-cap-marker-xyz'
+  const limit = 256
+  const head = `{"n":1,"t":"${marker} `
+  const units = `${secret} `.repeat(10)
+  const tail = `${'x'.repeat(80)}"}\n`
+  const line = `${head}${units}${tail}`
+  const beforeBytes = Buffer.byteLength(line, 'utf8')
+  const redactedLine = line.split(secret).join(mask)
+  const afterBytes = Buffer.byteLength(redactedLine, 'utf8')
+  assert.ok(beforeBytes <= limit, `fixture precondition: original line (${beforeBytes}) fits the cap ${limit}`)
+  assert.ok(afterBytes > limit, `fixture precondition: redacted line (${afterBytes}) exceeds the cap ${limit}`)
+  // Split at whole 7-char "abcdef " units so no occurrence straddles a frame.
+  const pieces = [`${head}${units.slice(0, 21)}`, units.slice(21, 49), `${units.slice(49)}${tail}`]
+  assert.equal(pieces.join(''), line)
+  const frames = pieces.map((piece) => zlib.zstdCompressSync(Buffer.from(piece, 'utf8')))
+  const original = Buffer.concat(frames)
+  await writeFile(logFile, original)
+  const { io, writes } = await recordingIo()
+  const originalParse = JSON.parse
+  const parsedLengths = []
+  JSON.parse = function (text, reviver) {
+    if (typeof text === 'string' && text.includes(marker)) parsedLengths.push(Buffer.byteLength(text, 'utf8'))
+    return originalParse.call(this, text, reviver)
+  }
+  try {
+    await assert.rejects(
+      () => core.redactLogFile(logFile, { secrets: [secret], prefixes: [] }, io, { limits: { maxLineBytes: limit } }),
+      (error) => {
+        assert.equal(error.status, 413)
+        assert.match(error.message, /脱敏后的文本中存在超过单行上限的长行/)
+        assert.match(error.message, new RegExp(`上限 ${limit} 字节`))
+        assert.match(error.messageEn, /The redacted text contains a line exceeding the per-line limit/)
+        assert.match(error.messageEn, /untouched/)
+        assert.doesNotMatch(error.messageEn, /[\u4e00-\u9fff]/)
+        return true
+      },
+    )
+  } finally {
+    JSON.parse = originalParse
+  }
+  assert.ok(parsedLengths.length > 0, 'the original within-cap line was still parsed')
+  assert.ok(parsedLengths.every((bytes) => bytes <= limit), 'no over-limit line reached JSON.parse')
+  assert.equal(parsedLengths.includes(afterBytes), false, 'the grown redacted line was never parsed')
+  assert.deepEqual(writes, [], 'no backup or staging write was attempted')
+  assert.deepEqual(await readFile(logFile), original, 'the original bytes are untouched')
+  assert.deepEqual((await readdir(dir)).filter((name) => name.includes('dsh-session-purge')), [], 'no backup/staging residue')
+})
+
+test('a cross-frame JSON line exactly at the per-line UTF-8 byte cap is accepted with multibyte text, escapes and a same-length mask', async (t) => {
+  const zlib = await import('node:zlib')
+  if (typeof zlib.zstdCompressSync !== 'function' || typeof zlib.zstdDecompressSync !== 'function') {
+    t.skip('runtime has no zstd support')
+    return
+  }
+  const dir = sessionDir(LONE)
+  await rm(dir, { recursive: true, force: true })
+  await mkdir(dir, { recursive: true })
+  const logFile = join(dir, 'session.v4.jsonl.zstd')
+  // 23 ASCII chars; the mask's UTF-8 bytes (the ellipsis is 3 bytes) are also 23.
+  const secret = 'secret-0123456789abcdef'
+  assert.equal(secret.length, 23)
+  const mask = `[REDACTED:${secret.slice(0, 4)}…len${secret.length}]`
+  assert.equal(Buffer.byteLength(mask, 'utf8'), Buffer.byteLength(secret, 'utf8'), 'fixture precondition: mask and secret have equal byte length')
+  const marker = 'at-limit-marker-xyz'
+  const limit = 384
+  const prefix = `{"n":1,"t":"${marker} 中文 \\"q\\" \\n \\u4e2d ${secret} 🚀 `
+  const body = `"}`
+  const suffix = `${body}\n`
+  // The cap counts the line itself (the newline terminator is not part of it).
+  const pad = 'x'.repeat(limit - Buffer.byteLength(prefix, 'utf8') - Buffer.byteLength(body, 'utf8'))
+  const line = `${prefix}${pad}${suffix}`
+  assert.equal(Buffer.byteLength(line.slice(0, -1), 'utf8'), limit)
+  assert.equal(Buffer.byteLength(line, 'utf8'), limit + 1, 'line content plus its newline')
+  assert.equal(Buffer.byteLength(line.slice(0, -1).split(secret).join(mask), 'utf8'), limit, 'the redacted line stays exactly at the cap')
+  assert.doesNotThrow(() => JSON.parse(line))
+  // The secret lives wholly in the first frame; the padding/suffix are split
+  // across four more frames (escapes and multibyte text included).
+  const pieces = [prefix, pad.slice(0, 100), pad.slice(100, 200), pad.slice(200), suffix].filter((piece) => piece.length > 0)
+  assert.ok(pieces.length >= 5, 'the at-cap line spans several frames')
+  assert.equal(pieces.join(''), line)
+  const frames = pieces.map((piece) => zlib.zstdCompressSync(Buffer.from(piece, 'utf8')))
+  const original = Buffer.concat(frames)
+  await writeFile(logFile, original)
+  const originalParse = JSON.parse
+  const parsedLengths = []
+  JSON.parse = function (text, reviver) {
+    if (typeof text === 'string' && text.includes(marker)) parsedLengths.push(Buffer.byteLength(text, 'utf8'))
+    return originalParse.call(this, text, reviver)
+  }
+  let entry
+  try {
+    entry = await core.redactLogFile(logFile, { secrets: [secret], prefixes: [] }, undefined, { limits: { maxLineBytes: limit } })
+  } finally {
+    JSON.parse = originalParse
+  }
+  assert.equal(entry.changed, true)
+  assert.equal(entry.frames, frames.length)
+  assert.equal(entry.replacements[mask], 1)
+  assert.equal(entry.bytesBefore, original.length)
+  assert.equal(entry.bytesAfter, (await stat(logFile)).size)
+  assert.ok(parsedLengths.length >= 2, 'the at-cap line was parsed before and after redaction')
+  assert.ok(parsedLengths.every((bytes) => bytes === limit), 'every parsed copy of the line was exactly at the cap')
+  const read = await readFile(logFile)
+  const starts = core.zstdFrameStarts(read, zlib.zstdDecompressSync)
+  assert.equal(starts.length, frames.length, 'frame count and order are preserved')
+  const text = Buffer.concat(starts.map((at, index) => zlib.zstdDecompressSync(read.subarray(at, index + 1 < starts.length ? starts[index + 1] : read.length)))).toString('utf8')
+  assert.equal(text, `${prefix.split(secret).join(mask)}${pad}${suffix}`)
+  assert.equal(Buffer.byteLength(text.slice(0, -1), 'utf8'), limit)
+  assert.equal(Buffer.byteLength(text, 'utf8'), limit + 1)
+  assert.equal(text.includes(secret), false)
+  assert.doesNotThrow(() => JSON.parse(text))
+  assert.equal(await exists(`${logFile}.dsh-session-purge.bak`), false)
+  assert.deepEqual((await readdir(dir)).filter((name) => name.includes('dsh-session-purge')), [])
+})
+
+test('a final line without a trailing newline is checked at end-of-stream: at cap accepted, one byte over refused', async (t) => {
+  const zlib = await import('node:zlib')
+  if (typeof zlib.zstdCompressSync !== 'function' || typeof zlib.zstdDecompressSync !== 'function') {
+    t.skip('runtime has no zstd support')
+    return
+  }
+  const dir = sessionDir(LONE)
+  await rm(dir, { recursive: true, force: true })
+  await mkdir(dir, { recursive: true })
+  const logFile = join(dir, 'session.v4.jsonl.zstd')
+  const secret = 'secret-0123456789abcdef' // 23 chars; its mask is also 23 UTF-8 bytes
+  const mask = `[REDACTED:${secret.slice(0, 4)}…len${secret.length}]`
+  const limit = 256
+  const build = (bytes) => {
+    const head = `{"n":1,"t":"${secret} `
+    const tail = `"}`
+    const pad = 'y'.repeat(bytes - Buffer.byteLength(head, 'utf8') - Buffer.byteLength(tail, 'utf8'))
+    return { head, pad, tail, line: `${head}${pad}${tail}` }
+  }
+  const atCap = build(limit)
+  assert.equal(Buffer.byteLength(atCap.line, 'utf8'), limit)
+  assert.equal(atCap.line.endsWith('\n'), false)
+  const splitAt = 100
+  const frames = [
+    atCap.head,
+    atCap.pad.slice(0, splitAt),
+    `${atCap.pad.slice(splitAt)}${atCap.tail}`,
+  ].map((piece) => zlib.zstdCompressSync(Buffer.from(piece, 'utf8')))
+  const original = Buffer.concat(frames)
+  await writeFile(logFile, original)
+  const entry = await core.redactLogFile(logFile, { secrets: [secret], prefixes: [] }, undefined, { limits: { maxLineBytes: limit } })
+  assert.equal(entry.changed, true)
+  assert.equal(entry.frames, 3)
+  assert.equal(entry.replacements[mask], 1)
+  const read = await readFile(logFile)
+  assert.equal(entry.bytesAfter, read.length)
+  const starts = core.zstdFrameStarts(read, zlib.zstdDecompressSync)
+  assert.equal(starts.length, 3)
+  const text = Buffer.concat(starts.map((at, index) => zlib.zstdDecompressSync(read.subarray(at, index + 1 < starts.length ? starts[index + 1] : read.length)))).toString('utf8')
+  assert.equal(text, `${atCap.head.split(secret).join(mask)}${atCap.pad}${atCap.tail}`)
+  assert.equal(text.endsWith('\n'), false, 'the missing trailing newline is not invented')
+  assert.doesNotThrow(() => JSON.parse(text))
+  assert.equal(await exists(`${logFile}.dsh-session-purge.bak`), false)
+  assert.deepEqual((await readdir(dir)).filter((name) => name.includes('dsh-session-purge')), [])
+
+  // Same shape, one byte more: the end-of-stream line is over the cap.
+  const over = build(limit + 1)
+  assert.equal(Buffer.byteLength(over.line, 'utf8'), limit + 1)
+  const overFrames = [
+    over.head,
+    over.pad.slice(0, splitAt),
+    `${over.pad.slice(splitAt)}${over.tail}`,
+  ].map((piece) => zlib.zstdCompressSync(Buffer.from(piece, 'utf8')))
+  const overOriginal = Buffer.concat(overFrames)
+  await writeFile(logFile, overOriginal)
+  const { io, writes } = await recordingIo()
+  await assert.rejects(
+    () => core.redactLogFile(logFile, { secrets: [secret], prefixes: [] }, io, { limits: { maxLineBytes: limit } }),
+    (error) => {
+      assert.equal(error.status, 413)
+      assert.match(error.message, /日志中存在超过脱敏单行上限的长行/)
+      assert.match(error.messageEn, /A log line exceeds the redaction per-line limit/)
+      assert.match(error.messageEn, /untouched/)
+      assert.doesNotMatch(error.messageEn, /[\u4e00-\u9fff]/)
+      return true
+    },
+  )
+  assert.deepEqual(writes, [])
+  assert.deepEqual(await readFile(logFile), overOriginal)
+  assert.deepEqual((await readdir(dir)).filter((name) => name.includes('dsh-session-purge')), [])
+})
+
+test('the per-line cap counts UTF-8 bytes: one byte over is refused, including a multibyte line whose character count fits', async (t) => {
+  const zlib = await import('node:zlib')
+  if (typeof zlib.zstdCompressSync !== 'function' || typeof zlib.zstdDecompressSync !== 'function') {
+    t.skip('runtime has no zstd support')
+    return
+  }
+  const dir = sessionDir(LONE)
+  await rm(dir, { recursive: true, force: true })
+  await mkdir(dir, { recursive: true })
+  const logFile = join(dir, 'session.v4.jsonl.zstd')
+  const secret = 'cap-secret-0123456789ab' // 23 chars -> 23-byte mask
+  const limit = 128
+  const head = `{"n":1,"t":"${secret} `
+  const body = `"}`
+  const tail = `${body}\n`
+
+  // (a) ASCII line: UTF-8 bytes == JS characters == limit + 1 (without the
+  // newline terminator), across two frames.
+  const padA = 'z'.repeat(limit + 1 - Buffer.byteLength(head, 'utf8') - Buffer.byteLength(body, 'utf8'))
+  const lineA = `${head}${padA}${tail}`
+  assert.equal(Buffer.byteLength(lineA.slice(0, -1), 'utf8'), limit + 1)
+  const originalA = Buffer.concat([
+    zlib.zstdCompressSync(Buffer.from(`${head}${padA.slice(0, 10)}`, 'utf8')),
+    zlib.zstdCompressSync(Buffer.from(`${padA.slice(10)}${tail}`, 'utf8')),
+  ])
+  await writeFile(logFile, originalA)
+  const { io: ioA, writes: writesA } = await recordingIo()
+  await assert.rejects(
+    () => core.redactLogFile(logFile, { secrets: [secret], prefixes: [] }, ioA, { limits: { maxLineBytes: limit } }),
+    (error) => {
+      assert.equal(error.status, 413)
+      assert.match(error.message, /日志中存在超过脱敏单行上限的长行/)
+      assert.match(error.messageEn, /A log line exceeds the redaction per-line limit/)
+      assert.doesNotMatch(error.messageEn, /[\u4e00-\u9fff]/)
+      return true
+    },
+  )
+  assert.deepEqual(writesA, [])
+  assert.deepEqual(await readFile(logFile), originalA)
+  assert.deepEqual((await readdir(dir)).filter((name) => name.includes('dsh-session-purge')), [])
+
+  // (b) Multibyte line: fewer JS characters than the cap, but limit + 1 UTF-8 bytes.
+  const remaining = limit + 1 - Buffer.byteLength(head, 'utf8') - Buffer.byteLength(body, 'utf8')
+  assert.ok(remaining >= 3)
+  const chinese = '中'.repeat(Math.floor(remaining / 3))
+  const rest = remaining - chinese.length * 3
+  const lineB = `${head}${chinese}${'w'.repeat(rest)}${tail}`
+  assert.equal(Buffer.byteLength(lineB.slice(0, -1), 'utf8'), limit + 1)
+  assert.ok(lineB.length <= limit, `fixture precondition: char count (${lineB.length}) fits the cap while UTF-8 bytes (${Buffer.byteLength(lineB.slice(0, -1), 'utf8')}) do not`)
+  const cutB = Math.max(head.length, Math.floor(lineB.length / 2))
+  const originalB = Buffer.concat([
+    zlib.zstdCompressSync(Buffer.from(lineB.slice(0, cutB), 'utf8')),
+    zlib.zstdCompressSync(Buffer.from(lineB.slice(cutB), 'utf8')),
+  ])
+  await writeFile(logFile, originalB)
+  const { io: ioB, writes: writesB } = await recordingIo()
+  await assert.rejects(
+    () => core.redactLogFile(logFile, { secrets: [secret], prefixes: [] }, ioB, { limits: { maxLineBytes: limit } }),
+    (error) => {
+      assert.equal(error.status, 413)
+      assert.match(error.message, /日志中存在超过脱敏单行上限的长行/)
+      assert.match(error.messageEn, /A log line exceeds the redaction per-line limit/)
+      assert.doesNotMatch(error.messageEn, /[\u4e00-\u9fff]/)
+      return true
+    },
+  )
+  assert.deepEqual(writesB, [])
+  assert.deepEqual(await readFile(logFile), originalB)
+  assert.deepEqual((await readdir(dir)).filter((name) => name.includes('dsh-session-purge')), [])
+})
+
+test('staging writes stay at or below writeChunkBytes even when a single compressed frame is larger than the chunk', async (t) => {
+  const zlib = await import('node:zlib')
+  if (typeof zlib.zstdCompressSync !== 'function' || typeof zlib.zstdDecompressSync !== 'function') {
+    t.skip('runtime has no zstd support')
+    return
+  }
+  const dir = sessionDir(LONE)
+  await rm(dir, { recursive: true, force: true })
+  await mkdir(dir, { recursive: true })
+  const logFile = join(dir, 'session.v4.jsonl.zstd')
+  const secret = 'staging-secret-0123456789'
+  const mask = `[REDACTED:${secret.slice(0, 4)}…len${secret.length}]`
+  const lines = [1, 2, 3].map((n) => `${JSON.stringify({
+    n,
+    t: `row ${n} ${n < 3 ? secret : 'plain'} 中文`,
+    values: Array.from({ length: 96 }, (_, i) => (i * 37 + n * 11) % 101),
+  })}\n`)
+  const frames = lines.map((line) => zlib.zstdCompressSync(Buffer.from(line, 'utf8')))
+  const limit = 32
+  assert.ok(frames.every((frame) => frame.length > limit), `fixture precondition: every compressed frame (${frames.map((frame) => frame.length).join(',')}) exceeds the chunk ${limit}`)
+  const original = Buffer.concat(frames)
+  await writeFile(logFile, original)
+  const originalMode = (await stat(logFile)).mode & 0o7777
+  const { io, writes } = await recordingIo()
+  const entry = await core.redactLogFile(logFile, { secrets: [secret], prefixes: [] }, io, { limits: { writeChunkBytes: limit } })
+  assert.equal(entry.changed, true)
+  assert.equal(entry.frames, frames.length)
+  const backupWrites = writes.filter((item) => item.path.endsWith('.bak'))
+  assert.equal(backupWrites.length, 1)
+  assert.equal(backupWrites[0].length, original.length, 'the backup still holds the whole original')
+  assert.equal(writes[0].path, backupWrites[0].path, 'the backup is still written before staging')
+  const stagingWrites = writes.filter((item) => item.path.includes('.dsh-session-purge.tmp'))
+  assert.ok(stagingWrites.length > frames.length, 'a frame larger than the chunk is split across multiple writes')
+  assert.ok(stagingWrites.every((item) => item.length >= 1 && item.length <= limit), `every staging write is <= ${limit} bytes: ${stagingWrites.map((item) => item.length).join(',')}`)
+  assert.equal(stagingWrites[0].flag, 'wx')
+  assert.equal(stagingWrites[0].mode, originalMode, 'the first slice still creates the staging file with the original mode')
+  assert.ok(stagingWrites.slice(1).every((item) => item.flag === 'a'), 'every later slice appends')
+  assert.ok(stagingWrites.slice(1).every((item) => item.mode === undefined), 'later slices do not re-create the file')
+  const staged = Buffer.concat(stagingWrites.map((item) => item.data))
+  const read = await readFile(logFile)
+  assert.deepEqual(staged, read, 'the concatenated writes are exactly the rewritten log')
+  assert.equal(entry.bytesBefore, original.length)
+  assert.equal(entry.bytesAfter, read.length)
+  assert.equal(stagingWrites.reduce((sum, item) => sum + item.length, 0), entry.bytesAfter)
+  const starts = core.zstdFrameStarts(read, zlib.zstdDecompressSync)
+  assert.equal(starts.length, frames.length, 'frame count preserved')
+  const text = Buffer.concat(starts.map((at, index) => zlib.zstdDecompressSync(read.subarray(at, index + 1 < starts.length ? starts[index + 1] : read.length)))).toString('utf8')
+  assert.equal(text.includes(secret), false)
+  assert.equal(text.includes(mask), true)
+  assert.equal(entry.replacements[mask], 2)
+  for (const line of text.split('\n')) if (line.trim()) assert.doesNotThrow(() => JSON.parse(line))
+  assert.equal(await exists(`${logFile}.dsh-session-purge.bak`), false)
+  assert.deepEqual((await readdir(dir)).filter((name) => name.includes('dsh-session-purge')), [])
+})
+
+test('a log that reaches maxOutputBytes exactly and is followed by empty zstd frames is accepted and keeps every frame', async (t) => {
+  const zlib = await import('node:zlib')
+  if (typeof zlib.zstdCompressSync !== 'function' || typeof zlib.zstdDecompressSync !== 'function') {
+    t.skip('runtime has no zstd support')
+    return
+  }
+  const dir = sessionDir(LONE)
+  await rm(dir, { recursive: true, force: true })
+  await mkdir(dir, { recursive: true })
+  const logFile = join(dir, 'session.v4.jsonl.zstd')
+  // 23 ASCII chars; the mask's UTF-8 bytes (the ellipsis is 3 bytes) are also
+  // 23, so the original frame, the redacted frame and the total are all
+  // exactly maxOutputBytes === 100.
+  const secret = 'secret-0123456789abcdef'
+  const mask = `[REDACTED:${secret.slice(0, 4)}…len${secret.length}]`
+  assert.equal(Buffer.byteLength(mask, 'utf8'), Buffer.byteLength(secret, 'utf8'))
+  const prefix = `{"n":1,"t":"中文 `
+  const suffix = `"}\n`
+  const pad = 'x'.repeat(100 - Buffer.byteLength(prefix, 'utf8') - Buffer.byteLength(secret, 'utf8') - Buffer.byteLength(suffix, 'utf8'))
+  const line = `${prefix}${pad}${secret}${suffix}`
+  assert.equal(Buffer.byteLength(line, 'utf8'), 100)
+  const redactedLine = `${prefix}${pad}${mask}${suffix}`
+  assert.equal(Buffer.byteLength(redactedLine, 'utf8'), 100)
+  const frames = [
+    zlib.zstdCompressSync(Buffer.from(line, 'utf8')),
+    zlib.zstdCompressSync(Buffer.alloc(0)),
+    zlib.zstdCompressSync(Buffer.alloc(0)),
+  ]
+  const original = Buffer.concat(frames)
+  await writeFile(logFile, original)
+  const entry = await core.redactLogFile(logFile, { secrets: [secret], prefixes: [] }, undefined, { limits: { maxOutputBytes: 100 } })
+  assert.equal(entry.changed, true)
+  assert.equal(entry.frames, 3, 'both trailing empty frames are preserved and counted')
+  assert.equal(entry.replacements[mask], 1)
+  assert.equal(entry.bytesBefore, original.length)
+  const read = await readFile(logFile)
+  assert.equal(entry.bytesAfter, read.length)
+  const starts = core.zstdFrameStarts(read, zlib.zstdDecompressSync)
+  assert.equal(starts.length, 3, 'exact cap plus empty frames keeps the frame layout')
+  const out = starts.map((at, index) => zlib.zstdDecompressSync(read.subarray(at, index + 1 < starts.length ? starts[index + 1] : read.length)))
+  assert.equal(out[0].toString('utf8'), redactedLine)
+  assert.equal(out[0].length, 100)
+  assert.equal(out[1].length, 0)
+  assert.equal(out[2].length, 0)
+  assert.equal(await exists(`${logFile}.dsh-session-purge.bak`), false)
+  assert.deepEqual((await readdir(dir)).filter((name) => name.includes('dsh-session-purge')), [])
+})
+
+test('the output cap counts UTF-8 bytes: a multibyte frame one byte over maxOutputBytes is refused as output-total with the original untouched', async (t) => {
+  const zlib = await import('node:zlib')
+  if (typeof zlib.zstdCompressSync !== 'function' || typeof zlib.zstdDecompressSync !== 'function') {
+    t.skip('runtime has no zstd support')
+    return
+  }
+  const dir = sessionDir(LONE)
+  await rm(dir, { recursive: true, force: true })
+  await mkdir(dir, { recursive: true })
+  const logFile = join(dir, 'session.v4.jsonl.zstd')
+  const line = `{"n":1,"t":"${'中'.repeat(28)}ab"}\n`
+  assert.equal(Buffer.byteLength(line, 'utf8'), 101)
+  assert.ok(line.length <= 100, `fixture precondition: character count (${line.length}) is below the cap while UTF-8 bytes are one over`)
+  const original = zlib.zstdCompressSync(Buffer.from(line, 'utf8'))
+  await writeFile(logFile, original)
+  const { io, writes } = await recordingIo()
+  await assert.rejects(
+    () => core.redactLogFile(logFile, { secrets: ['absent-secret-123'], prefixes: [] }, io, { limits: { maxOutputBytes: 100 } }),
+    (error) => {
+      assert.equal(error.status, 413)
+      assert.match(error.message, /日志解压输出超过脱敏上限/)
+      assert.match(error.messageEn, /The decompressed log exceeds the redaction output limit/)
+      assert.match(error.messageEn, /limit 100 bytes/)
+      assert.match(error.messageEn, /untouched/)
+      assert.doesNotMatch(error.messageEn, /[\u4e00-\u9fff]/)
+      return true
+    },
+  )
+  assert.deepEqual(writes, [], 'no backup or staging write was attempted')
+  assert.deepEqual(await readFile(logFile), original, 'the original bytes are untouched')
+  assert.deepEqual((await readdir(dir)).filter((name) => name.includes('dsh-session-purge')), [])
+})
+
+test('a non-empty frame after the output cap is still refused as output-total, even a one-byte tail', async (t) => {
+  const zlib = await import('node:zlib')
+  if (typeof zlib.zstdCompressSync !== 'function' || typeof zlib.zstdDecompressSync !== 'function') {
+    t.skip('runtime has no zstd support')
+    return
+  }
+  const dir = sessionDir(LONE)
+  await rm(dir, { recursive: true, force: true })
+  await mkdir(dir, { recursive: true })
+  const logFile = join(dir, 'session.v4.jsonl.zstd')
+  // 23 ASCII chars; the mask's UTF-8 bytes (the ellipsis is 3 bytes) are also
+  // 23, so redaction preserves the frame's byte length and the original and
+  // redacted totals both sit exactly at maxOutputBytes.
+  const secret = 'secret-0123456789abcdef'
+  const mask = `[REDACTED:${secret.slice(0, 4)}…len${secret.length}]`
+  assert.equal(Buffer.byteLength(mask, 'utf8'), Buffer.byteLength(secret, 'utf8'))
+  const prefix = `{"n":1,"t":"中文 `
+  const suffix = `"}\n`
+  const pad = 'x'.repeat(100 - Buffer.byteLength(prefix, 'utf8') - Buffer.byteLength(secret, 'utf8') - Buffer.byteLength(suffix, 'utf8'))
+  const line = `${prefix}${pad}${secret}${suffix}`
+  assert.equal(Buffer.byteLength(line, 'utf8'), 100, 'fixture precondition: frame output is exactly maxOutputBytes')
+  assert.equal(Buffer.byteLength(`${prefix}${pad}${mask}${suffix}`, 'utf8'), 100, 'fixture precondition: redacted output is also exactly maxOutputBytes')
+  const head = zlib.zstdCompressSync(Buffer.from(line, 'utf8'))
+  const tails = [
+    { label: 'one-byte tail', text: '\n', limits: { maxOutputBytes: 100 } },
+    { label: 'multi-byte tail', text: 'tail\n', limits: { maxOutputBytes: 100 } },
+    // A tail larger than maxFrameBytes as well: at remaining === 0 the
+    // classification must still be output-total, not output-frame.
+    { label: 'tail over both caps', text: 'z'.repeat(150), limits: { maxOutputBytes: 100, maxFrameBytes: 100 } },
+  ]
+  for (const { label, text, limits } of tails) {
+    const original = Buffer.concat([head, zlib.zstdCompressSync(Buffer.from(text, 'utf8'))])
+    await writeFile(logFile, original)
+    const { io, writes } = await recordingIo()
+    await assert.rejects(
+      () => core.redactLogFile(logFile, { secrets: [secret], prefixes: [] }, io, { limits }),
+      (error) => {
+        assert.equal(error.status, 413)
+        assert.match(error.message, /日志解压输出超过脱敏上限/)
+        assert.match(error.messageEn, /The decompressed log exceeds the redaction output limit/)
+        assert.match(error.messageEn, /untouched/)
+        assert.doesNotMatch(error.messageEn, /[\u4e00-\u9fff]/)
+        return true
+      },
+      `${label}: a non-empty frame after the exact cap must be refused as output-total`,
+    )
+    assert.deepEqual(writes, [], `${label}: no backup or staging write was attempted`)
+    assert.deepEqual(await readFile(logFile), original, `${label}: the original bytes are untouched`)
+    assert.deepEqual((await readdir(dir)).filter((name) => name.includes('dsh-session-purge')), [], `${label}: no residue`)
+  }
+})
+
+// --- 0.5.47 task-11: multi-byte UTF-8 code points split across zstd frames ---
+
+/** Compress byte slices of one buffer as independent zstd frames. */
+function framesFromCuts(zlib, bytes, cuts) {
+  const frames = []
+  let from = 0
+  for (const cut of [...cuts, bytes.length]) {
+    assert.ok(cut > from && cut <= bytes.length, `invalid frame cut ${cut} for ${bytes.length} bytes`)
+    frames.push(zlib.zstdCompressSync(bytes.subarray(from, cut)))
+    from = cut
+  }
+  return frames
+}
+
+test('a multibyte secret whose code point is split inside a frame boundary is still detected and refused (500, untouched)', async (t) => {
+  const zlib = await import('node:zlib')
+  if (typeof zlib.zstdCompressSync !== 'function' || typeof zlib.zstdDecompressSync !== 'function') {
+    t.skip('runtime has no zstd support')
+    return
+  }
+  const dir = sessionDir(LONE)
+  await rm(dir, { recursive: true, force: true })
+  await mkdir(dir, { recursive: true })
+  const logFile = join(dir, 'session.v4.jsonl.zstd')
+
+  const cases = []
+  // A 3-byte 汉字 inside the secret, cut after its 1st or 2nd byte.
+  {
+    const secret = '密钥abcdef'
+    const bytes = Buffer.from(`${JSON.stringify({ n: 1, t: `前 ${secret} 后` })}\n`, 'utf8')
+    const at = bytes.indexOf(Buffer.from('密', 'utf8'))
+    assert.ok(at > 0)
+    for (const cut of [1, 2]) cases.push({ name: `密 cut ${cut}`, secrets: [secret], bytes, cuts: [at + cut] })
+  }
+  // A 4-byte emoji inside the secret, cut after 1/2/3 bytes and split over three frames.
+  {
+    const secret = '密钥🔒abcdef'
+    const bytes = Buffer.from(`${JSON.stringify({ n: 2, t: `前 ${secret} 后` })}\n`, 'utf8')
+    const at = bytes.indexOf(Buffer.from('🔒', 'utf8'))
+    assert.ok(at > 0)
+    for (const cut of [1, 2, 3]) cases.push({ name: `🔒 cut ${cut}`, secrets: [secret], bytes, cuts: [at + cut] })
+    cases.push({ name: '🔒 across three frames', secrets: [secret], bytes, cuts: [at + 1, at + 3] })
+  }
+  // Two different code points of the secret cut inside their bytes in one log.
+  {
+    const secret = '密🔒钥abcdef'
+    const bytes = Buffer.from(`${JSON.stringify({ n: 3, t: `前 ${secret} 后` })}\n`, 'utf8')
+    const atMi = bytes.indexOf(Buffer.from('密', 'utf8'))
+    const atLock = bytes.indexOf(Buffer.from('🔒', 'utf8'))
+    assert.ok(atMi > 0 && atLock > atMi)
+    cases.push({ name: '密 and 🔒 both cut', secrets: [secret], bytes, cuts: [atMi + 2, atLock + 1] })
+  }
+  // A replaceable ASCII secret is rewritten in the same pass, yet the split
+  // multibyte secret surviving across the boundary must still abort (no
+  // "changed" success with the secret left behind).
+  {
+    const splitSecret = '密钥abcdef'
+    const otherSecret = 'other-secret-123'
+    const bytes = Buffer.from(`${JSON.stringify({ n: 4, t: `${otherSecret} 前 ${splitSecret} 后` })}\n`, 'utf8')
+    const at = bytes.indexOf(Buffer.from('密', 'utf8'))
+    assert.ok(at > 0)
+    cases.push({ name: 'mixed with a replaceable ASCII secret', secrets: [splitSecret, otherSecret], bytes, cuts: [at + 1] })
+  }
+
+  for (const { name, secrets, bytes, cuts } of cases) {
+    const original = Buffer.concat(framesFromCuts(zlib, bytes, cuts))
+    await writeFile(logFile, original)
+    const { io, writes } = await recordingIo()
+    await assert.rejects(
+      () => core.redactLogFile(logFile, { secrets, prefixes: [] }, io),
+      (error) => {
+        assert.equal(error.status, 500, name)
+        assert.match(error.message, /脱敏后仍检测到敏感值，已放弃/, name)
+        assert.match(error.messageEn, /A sensitive value is still present after redaction; abandoned/, name)
+        assert.doesNotMatch(error.messageEn, /[\u4e00-\u9fff]/, name)
+        return true
+      },
+      `${name}: a multibyte secret split inside a code point must be refused, not reported as no match`,
+    )
+    assert.deepEqual(writes, [], `${name}: no backup or staging write was attempted`)
+    assert.deepEqual(await readFile(logFile), original, `${name}: the original bytes stay untouched`)
+    assert.deepEqual((await readdir(dir)).filter((entry) => entry.includes('dsh-session-purge')), [], `${name}: no backup/staging residue`)
+  }
+})
+
+test('a code point split across frames no longer inflates the redacted line: no-hit stays unchanged and equal-length masks succeed at a 128-byte cap', async (t) => {
+  const zlib = await import('node:zlib')
+  if (typeof zlib.zstdCompressSync !== 'function' || typeof zlib.zstdDecompressSync !== 'function') {
+    t.skip('runtime has no zstd support')
+    return
+  }
+  const dir = sessionDir(LONE)
+  await rm(dir, { recursive: true, force: true })
+  await mkdir(dir, { recursive: true })
+  const logFile = join(dir, 'session.v4.jsonl.zstd')
+  const secret = 'secret-0123456789abcdef' // 23 ASCII chars -> 23-byte mask
+  const mask = `[REDACTED:${secret.slice(0, 4)}…len${secret.length}]`
+  assert.equal(Buffer.byteLength(mask, 'utf8'), 23)
+  const limit = 128
+  const build = (withSecret) => {
+    const head = '{"n":1,"t":"'
+    const tail = '"}'
+    const base = `${head}${withSecret ? `${secret} ` : ''}🚀 `
+    const pad = 'x'.repeat(127 - Buffer.byteLength(base, 'utf8') - Buffer.byteLength(tail, 'utf8'))
+    const line = `${base}${pad}${tail}\n`
+    assert.equal(Buffer.byteLength(line, 'utf8') - 1, 127, 'fixture precondition: one valid JSON line of exactly 127 UTF-8 bytes')
+    return line
+  }
+
+  for (const cut of [1, 2, 3]) {
+    // (A) No hit: the old lossy decode turned the split emoji into fake
+    // U+FFFD bytes and wrongly reported a redacted-line 413. Now the frame
+    // bytes are reused and the entry is the normal empty change.
+    const noHitBytes = Buffer.from(build(false), 'utf8')
+    const noHitEmojiAt = noHitBytes.indexOf(Buffer.from('🚀', 'utf8'))
+    assert.ok(noHitEmojiAt > 0)
+    const noHitOriginal = Buffer.concat(framesFromCuts(zlib, noHitBytes, [noHitEmojiAt + cut]))
+    await writeFile(logFile, noHitOriginal)
+    const noHitIo = await recordingIo()
+    const noHit = await core.redactLogFile(logFile, { secrets: ['absent-secret-xyz'], prefixes: [] }, noHitIo.io, { limits: { maxLineBytes: limit } })
+    assert.equal(noHit.changed, false, `cut ${cut}: no match must stay unchanged`)
+    assert.deepEqual(noHit.replacements, {}, `cut ${cut}`)
+    assert.equal(noHit.frames, 2, `cut ${cut}`)
+    assert.equal(noHit.bytesBefore, noHitOriginal.length, `cut ${cut}`)
+    assert.equal(noHit.bytesAfter, noHitOriginal.length, `cut ${cut}`)
+    assert.deepEqual(noHitIo.writes, [], `cut ${cut}: no backup or staging write`)
+    assert.deepEqual(await readFile(logFile), noHitOriginal, `cut ${cut}: original bytes untouched`)
+    assert.deepEqual((await readdir(dir)).filter((entry) => entry.includes('dsh-session-purge')), [], `cut ${cut}: no residue`)
+
+    // (B) Same 127-byte line with a 23-byte secret whose mask is 23 bytes:
+    // the rewrite must succeed, keep the line at 127 bytes and leave the
+    // split emoji's bytes intact (no U+FFFD anywhere).
+    const hitLine = build(true)
+    const hitBytes = Buffer.from(hitLine, 'utf8')
+    const hitEmojiAt = hitBytes.indexOf(Buffer.from('🚀', 'utf8'))
+    assert.ok(hitEmojiAt > 0)
+    const hitCuts = [hitEmojiAt + cut]
+    const hitOriginal = Buffer.concat(framesFromCuts(zlib, hitBytes, hitCuts))
+    await writeFile(logFile, hitOriginal)
+    const hitIo = await recordingIo()
+    const hit = await core.redactLogFile(logFile, { secrets: [secret], prefixes: [] }, hitIo.io, { limits: { maxLineBytes: limit } })
+    assert.equal(hit.changed, true, `cut ${cut}: the equal-length rewrite must succeed`)
+    assert.equal(hit.frames, 2, `cut ${cut}`)
+    assert.deepEqual(hit.replacements, { [mask]: 1 }, `cut ${cut}`)
+    assert.equal(hit.bytesBefore, hitOriginal.length, `cut ${cut}`)
+    const read = await readFile(logFile)
+    assert.equal(hit.bytesAfter, read.length, `cut ${cut}`)
+    const starts = core.zstdFrameStarts(read, zlib.zstdDecompressSync)
+    assert.equal(starts.length, 2, `cut ${cut}: frame count preserved`)
+    const outFrames = starts.map((at, index) => zlib.zstdDecompressSync(read.subarray(at, index + 1 < starts.length ? starts[index + 1] : read.length)))
+    const finalBytes = Buffer.concat(outFrames)
+    const expected = Buffer.from(hitLine.split(secret).join(mask), 'utf8')
+    assert.deepEqual(finalBytes, expected, `cut ${cut}: the final bytes equal the expected lossless rewrite`)
+    assert.equal(expected.length, 128, 'line content 127 bytes + newline')
+    // The secret precedes the emoji here, so frame 1 is rewritten while the
+    // trailing fragment of the emoji and frame 2's leading continuation bytes
+    // must come through byte-for-byte unchanged.
+    assert.deepEqual(outFrames[0].subarray(-cut), hitBytes.subarray(hitCuts[0] - cut, hitCuts[0]), `cut ${cut}: the emoji's leading bytes at the end of frame 1 are untouched`)
+    assert.deepEqual(outFrames[1].subarray(0, 4 - cut), hitBytes.subarray(hitCuts[0], hitCuts[0] + (4 - cut)), `cut ${cut}: the emoji's continuation bytes at the start of frame 2 are untouched`)
+    assert.equal(finalBytes.includes(Buffer.from([0xef, 0xbf, 0xbd])), false, `cut ${cut}: no U+FFFD was written`)
+    assert.equal(finalBytes.includes(Buffer.from('🚀', 'utf8')), true, `cut ${cut}: the emoji is intact`)
+    assert.doesNotThrow(() => JSON.parse(expected.toString('utf8').trim()), `cut ${cut}`)
+    assert.equal(await exists(`${logFile}.dsh-session-purge.bak`), false)
+    assert.deepEqual((await readdir(dir)).filter((entry) => entry.includes('dsh-session-purge')), [], `cut ${cut}: no residue`)
+  }
+})
+
+test('an at-cap line with a split emoji and equal-length mask is accepted losslessly, while a true after-growth overflow is still refused with 413', async (t) => {
+  const zlib = await import('node:zlib')
+  if (typeof zlib.zstdCompressSync !== 'function' || typeof zlib.zstdDecompressSync !== 'function') {
+    t.skip('runtime has no zstd support')
+    return
+  }
+  const dir = sessionDir(LONE)
+  await rm(dir, { recursive: true, force: true })
+  await mkdir(dir, { recursive: true })
+  const logFile = join(dir, 'session.v4.jsonl.zstd')
+  const limit = 128
+  const secret23 = 'secret-0123456789abcdef'
+  const mask23 = `[REDACTED:${secret23.slice(0, 4)}…len${secret23.length}]`
+  const shortSecret = 'abcdef'
+  const shortMask = `[REDACTED:${shortSecret.slice(0, 4)}…len${shortSecret.length}]`
+  const growth = Buffer.byteLength(shortMask, 'utf8') - Buffer.byteLength(shortSecret, 'utf8')
+  assert.equal(growth, 16, 'fixture precondition: abcdef (6 bytes) becomes a 22-byte mask')
+
+  // (a) Content exactly 128 bytes (at cap), emoji cut inside; equal-length mask.
+  for (const cut of [1, 2, 3]) {
+    const head = '{"n":1,"t":"'
+    const tail = '"}'
+    // Emoji BEFORE the secret: frame 1 ends inside the emoji and is untouched;
+    // frame 2 starts with the emoji's continuation bytes and performs the
+    // replacement in the valid run that follows them.
+    const base = `${head}🚀 ${secret23} `
+    const pad = 'x'.repeat(limit - Buffer.byteLength(base, 'utf8') - Buffer.byteLength(tail, 'utf8'))
+    const line = `${base}${pad}${tail}\n`
+    assert.equal(Buffer.byteLength(line, 'utf8') - 1, limit)
+    const bytes = Buffer.from(line, 'utf8')
+    const emojiAt = bytes.indexOf(Buffer.from('🚀', 'utf8'))
+    assert.ok(emojiAt > 0)
+    const original = Buffer.concat(framesFromCuts(zlib, bytes, [emojiAt + cut]))
+    await writeFile(logFile, original)
+    const entry = await core.redactLogFile(logFile, { secrets: [secret23], prefixes: [] }, undefined, { limits: { maxLineBytes: limit } })
+    assert.equal(entry.changed, true, `cut ${cut}: the at-cap line with a split emoji must be accepted`)
+    assert.equal(entry.frames, 2, `cut ${cut}`)
+    assert.deepEqual(entry.replacements, { [mask23]: 1 }, `cut ${cut}`)
+    const read = await readFile(logFile)
+    assert.equal(entry.bytesAfter, read.length, `cut ${cut}`)
+    const starts = core.zstdFrameStarts(read, zlib.zstdDecompressSync)
+    assert.equal(starts.length, 2, `cut ${cut}`)
+    const outFrames = starts.map((at, index) => zlib.zstdDecompressSync(read.subarray(at, index + 1 < starts.length ? starts[index + 1] : read.length)))
+    assert.deepEqual(outFrames[0], bytes.subarray(0, emojiAt + cut), `cut ${cut}: frame 1 ending inside the emoji is untouched`)
+    assert.deepEqual(outFrames[1].subarray(0, 4 - cut), bytes.subarray(emojiAt + cut, emojiAt + 4), `cut ${cut}: frame 2 keeps the emoji's continuation bytes`)
+    const text = Buffer.concat(outFrames).toString('utf8')
+    assert.equal(text, line.split(secret23).join(mask23), `cut ${cut}: lossless at-cap output`)
+    assert.equal(Buffer.byteLength(text, 'utf8') - 1, limit, `cut ${cut}: still exactly at the cap`)
+    assert.equal(text.includes('\uFFFD'), false, `cut ${cut}: no replacement character`)
+    assert.equal(text.includes('🚀'), true, `cut ${cut}: emoji intact`)
+    assert.doesNotThrow(() => JSON.parse(text), `cut ${cut}`)
+    assert.equal(await exists(`${logFile}.dsh-session-purge.bak`), false)
+    assert.deepEqual((await readdir(dir)).filter((entryName) => entryName.includes('dsh-session-purge')), [], `cut ${cut}: no residue`)
+  }
+
+  // (b) True after-growth across a split boundary: content 112 -> 128 bytes
+  // fits the cap and succeeds; 113 -> 129 bytes is a real over-limit and
+  // stays a bilingual 413 with no writes (not a fake U+FFFD inflation).
+  for (const accepted of [true, false]) {
+    const head = '{"n":1,"t":"'
+    const tail = '"}'
+    const base = `${head}${shortSecret} 🚀 `
+    const targetAfter = accepted ? limit : limit + 1
+    const targetContent = targetAfter - growth
+    const pad = 'x'.repeat(targetContent - Buffer.byteLength(base, 'utf8') - Buffer.byteLength(tail, 'utf8'))
+    const line = `${base}${pad}${tail}\n`
+    assert.equal(Buffer.byteLength(line, 'utf8') - 1 + growth, targetAfter, 'fixture precondition: the true redacted size decides the cap')
+    const bytes = Buffer.from(line, 'utf8')
+    const emojiAt = bytes.indexOf(Buffer.from('🚀', 'utf8'))
+    assert.ok(emojiAt > 0)
+    const original = Buffer.concat(framesFromCuts(zlib, bytes, [emojiAt + 1]))
+    await writeFile(logFile, original)
+    if (accepted) {
+      const entry = await core.redactLogFile(logFile, { secrets: [shortSecret], prefixes: [] }, undefined, { limits: { maxLineBytes: limit } })
+      assert.equal(entry.changed, true, 'content growing from 112 to exactly 128 must succeed')
+      assert.deepEqual(entry.replacements, { [shortMask]: 1 })
+      const read = await readFile(logFile)
+      assert.equal(entry.bytesAfter, read.length)
+      const starts = core.zstdFrameStarts(read, zlib.zstdDecompressSync)
+      assert.equal(starts.length, 2)
+      const text = Buffer.concat(starts.map((at, index) => zlib.zstdDecompressSync(read.subarray(at, index + 1 < starts.length ? starts[index + 1] : read.length)))).toString('utf8')
+      assert.equal(text, line.split(shortSecret).join(shortMask))
+      assert.equal(Buffer.byteLength(text, 'utf8') - 1, limit)
+      assert.equal(text.includes('🚀'), true)
+      assert.equal(text.includes('\uFFFD'), false)
+      assert.doesNotThrow(() => JSON.parse(text))
+      assert.equal(await exists(`${logFile}.dsh-session-purge.bak`), false)
+      assert.deepEqual((await readdir(dir)).filter((entryName) => entryName.includes('dsh-session-purge')), [])
+    } else {
+      const { io, writes } = await recordingIo()
+      await assert.rejects(
+        () => core.redactLogFile(logFile, { secrets: [shortSecret], prefixes: [] }, io, { limits: { maxLineBytes: limit } }),
+        (error) => {
+          assert.equal(error.status, 413)
+          assert.match(error.message, /脱敏后的文本中存在超过单行上限的长行/)
+          assert.match(error.messageEn, /The redacted text contains a line exceeding the per-line limit/)
+          assert.match(error.messageEn, /untouched/)
+          assert.doesNotMatch(error.messageEn, /[\u4e00-\u9fff]/)
+          return true
+        },
+      )
+      assert.deepEqual(writes, [], 'a true after-growth overflow writes nothing')
+      assert.deepEqual(await readFile(logFile), original, 'the original bytes are untouched')
+      assert.deepEqual((await readdir(dir)).filter((entryName) => entryName.includes('dsh-session-purge')), [], 'no residue')
+    }
+  }
+})
+
+test('genuinely malformed bytes inside a frame are preserved verbatim while a valid-run secret is still redacted', async (t) => {
+  const zlib = await import('node:zlib')
+  if (typeof zlib.zstdCompressSync !== 'function' || typeof zlib.zstdDecompressSync !== 'function') {
+    t.skip('runtime has no zstd support')
+    return
+  }
+  const dir = sessionDir(LONE)
+  await rm(dir, { recursive: true, force: true })
+  await mkdir(dir, { recursive: true })
+  const logFile = join(dir, 'session.v4.jsonl.zstd')
+  const secret = 'malformed-run-secret-0123456789'
+  const mask = `[REDACTED:${secret.slice(0, 4)}…len${secret.length}]`
+  const head = Buffer.from('{"n":1,"t":"', 'utf8')
+  const bad = Buffer.from([0xff, 0xfe])
+  const tail = Buffer.from(` ${secret} 后"}\n`, 'utf8')
+  const frame = Buffer.concat([head, bad, tail])
+  assert.notDeepEqual(Buffer.from(frame.toString('utf8'), 'utf8'), frame, 'fixture precondition: the frame is not valid UTF-8')
+  const original = zlib.zstdCompressSync(frame)
+  await writeFile(logFile, original)
+  const entry = await core.redactLogFile(logFile, { secrets: [secret], prefixes: [] })
+  assert.equal(entry.changed, true)
+  assert.equal(entry.frames, 1)
+  assert.deepEqual(entry.replacements, { [mask]: 1 })
+  const read = await readFile(logFile)
+  assert.equal(entry.bytesAfter, read.length)
+  const starts = core.zstdFrameStarts(read, zlib.zstdDecompressSync)
+  assert.equal(starts.length, 1)
+  const out = zlib.zstdDecompressSync(read.subarray(starts[0]))
+  assert.deepEqual(out, Buffer.concat([head, bad, Buffer.from(` ${mask} 后"}\n`, 'utf8')]), 'invalid bytes stay verbatim and only the valid-run secret is masked')
+  assert.equal(out.includes(Buffer.from([0xef, 0xbf, 0xbd])), false, 'no U+FFFD was introduced')
+  assert.equal(out.includes(bad), true)
+  assert.equal(await exists(`${logFile}.dsh-session-purge.bak`), false)
+  assert.deepEqual((await readdir(dir)).filter((name) => name.includes('dsh-session-purge')), [])
+})
+
+test('utf8SequenceLength matches RFC 3629 at the classic valid and invalid byte boundaries (table-driven)', async () => {
+  const { isUtf8 } = await import('node:buffer')
+  const bytes = (hex) => Buffer.from(hex.replace(/\s+/g, ''), 'hex')
+  // [hex, expected length at offset 0] — every entry is a COMPLETE sequence.
+  const valid = [
+    ['00', 1], // NUL
+    ['7f', 1], // DEL
+    ['41', 1],
+    ['c2 80', 2], // U+0080, first valid 2-byte form
+    ['df bf', 2], // U+07FF, last 2-byte form
+    ['e0 a0 80', 3], // U+0800, first valid 3-byte form
+    ['ed 9f bf', 3], // U+D7FF, just below the surrogates
+    ['ee 80 80', 3], // U+E000, just above the surrogates
+    ['ef bf bf', 3], // U+FFFF
+    ['e4 b8 ad', 3], // 中
+    ['f0 90 80 80', 4], // U+10000, first valid 4-byte form
+    ['f1 80 80 80', 4],
+    ['f4 8f bf bf', 4], // U+10FFFF, last valid code point
+    ['f0 9f 9a 80', 4], // 🚀
+  ]
+  for (const [hex, expected] of valid) {
+    const buf = bytes(hex)
+    assert.equal(buf.length, expected, `${hex}: table length`)
+    assert.equal(isUtf8(buf), true, `${hex}: isUtf8 must accept the complete sequence`)
+    assert.equal(core.utf8SequenceLength(buf, 0), expected, `${hex}: full sequence length`)
+    assert.equal(core.utf8SequenceLength(buf, 0) > 0, isUtf8(buf), `${hex}: positive length iff valid UTF-8`)
+    // Every byte consumed by the sequence is verified: continuation bytes are
+    // not sequence starts, and the whole buffer round-trips as UTF-8.
+    for (let at = 1; at < buf.length; at++) {
+      assert.equal(core.utf8SequenceLength(buf, at), 0, `${hex}: continuation byte ${at} is not a sequence start`)
+    }
+    assert.equal(Buffer.from(buf.toString('utf8'), 'utf8').equals(buf), true, `${hex}: round-trips byte-for-byte`)
+  }
+
+  const invalid = [
+    ['c0 af', 'overlong 2-byte /'],
+    ['c1 bf', 'overlong 2-byte'],
+    ['e0 80 af', 'overlong 3-byte'],
+    ['e0 9f bf', 'overlong 3-byte boundary'],
+    ['f0 80 80 af', 'overlong 4-byte'],
+    ['f0 8f bf bf', 'overlong 4-byte boundary'],
+    ['ed a0 80', 'surrogate U+D800'],
+    ['ed bf bf', 'surrogate U+DFFF'],
+    ['f4 90 80 80', 'above U+10FFFF'],
+    ['f5 80 80 80', 'invalid lead F5'],
+    ['f7 bf bf bf', 'invalid lead F7'],
+    ['f8 88 80 80 80', '5-byte lead'],
+    ['fe', 'invalid lead FE'],
+    ['ff', 'invalid lead FF'],
+    ['80', 'stray continuation 80'],
+    ['bf', 'stray continuation BF'],
+    ['c2', 'truncated 2-byte'],
+    ['e2 82', 'truncated 3-byte'],
+    ['f0 9f 92', 'truncated 4-byte'],
+    ['f0', 'truncated 4-byte lead only'],
+    ['e0 a0', 'truncated 3-byte boundary'],
+    ['f4 8f bf', 'truncated 4-byte boundary'],
+    ['c2 41', '2-byte with wrong continuation'],
+    ['c2 c0', '2-byte with a lead byte as continuation'],
+    ['e2 82 41', '3-byte with wrong third byte'],
+    ['e2 41 80', '3-byte with wrong second byte'],
+    ['f0 9f 92 41', '4-byte with wrong fourth byte'],
+    ['f0 9f 41 80', '4-byte with wrong third byte'],
+    ['f0 41 92 80', '4-byte with wrong second byte'],
+  ]
+  for (const [hex, why] of invalid) {
+    const buf = bytes(hex)
+    assert.equal(isUtf8(buf), false, `${hex} (${why}): isUtf8 must reject it`)
+    assert.equal(core.utf8SequenceLength(buf, 0), 0, `${hex} (${why}): must return 0`)
+    assert.equal(core.utf8SequenceLength(buf, 0) > 0, isUtf8(buf), `${hex} (${why}): positive length iff valid UTF-8`)
+  }
+
+  // isUtf8 accepts a valid multi-byte tail; offsets inside a mixed buffer
+  // report each sequence's own length (and 0 past the end).
+  const mixed = bytes('41 e4 b8 ad f0 9f 9a 80')
+  assert.equal(isUtf8(mixed), true)
+  assert.equal(core.utf8SequenceLength(mixed, 0), 1)
+  assert.equal(core.utf8SequenceLength(mixed, 1), 3)
+  assert.equal(core.utf8SequenceLength(mixed, 4), 4)
+  assert.equal(core.utf8SequenceLength(mixed, mixed.length), 0)
+  assert.equal(isUtf8(mixed.subarray(1)), true)
+  assert.equal(isUtf8(mixed.subarray(4)), true)
+  // A valid prefix followed by an invalid byte: the prefix still reports its
+  // own length, while isUtf8 over the whole buffer is false.
+  const tailBad = bytes('41 e4 b8 ad ff')
+  assert.equal(isUtf8(tailBad), false)
+  assert.equal(core.utf8SequenceLength(tailBad, 0), 1)
+  assert.equal(core.utf8SequenceLength(tailBad, 1), 3)
+  assert.equal(core.utf8SequenceLength(tailBad, 4), 0)
+})

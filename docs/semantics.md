@@ -1,77 +1,129 @@
-# 删除与脱敏语义（详细）
+# 删除、脱敏与对话显示语义
 
-本文件是 README 的详细版，承载删除/脱敏管线、接口与目录结构的完整说明；README 只保留摘要。两处若有出入，以本文件与代码为准。
+本文件是 README 的详细契约；与 README 摘要冲突时以代码和本文件为准。所有接入点均为未文档化的 DSH 内部实现，兼容基线为 0.3.0-rc.4。
 
-## 删除语义
+## 删除
 
-```
-ctx.get('sessionQuery').listSessions()           → 会话/驻留/子代理图的统一 live-preferred 枚举（无该服务时回退公开 store + persistence）
-ctx.get('sessionProjectionCache')                → 按 header 取校验过的投影行（标题优先来源；无 header 的残留行回退原始域记录）
-ctx.get('sessions')                              → 活会话：flush（驻留对象在无代理持有时再驱逐）
-ctx.get('sessionPersistence').list()/stat()      → 面板尺寸（快照 sizeBytes）与日志位置交叉校验
-ctx.get('storageDomain') → 'session_projcache'   → 投影缓存行（域 + 文件双层）
-ctx.get('storageDomain') → 'workspace'           → 工作区记账 + 归档/置顶集合（域 + 文件双层）
-$DSH_HOME/sessions/<projectKey>/<id>/            → 磁盘日志目录
-%TEMP%/dsh-{subprocess,spill,acl-skill,...}-*    → 内容提及该会话 id 的工具输出目录（归因清扫）
-header.parentSession === id                      → 子代理级联
-ctx.emit('api-session/removed')                  → 通知全部客户端刷新
-```
-
-- 顺序：先删日志并验证删净，再清记账（半删会话不会掉出分组）；清理后逐层事后验证，未净显式报错，可直接重试；
-- 工作区记录另走 harness 的 `workspaceRegistry.delete()`（pendingMutation 协议，进程在删除过程中退出也能在下次启动收尾）；无该服务时降级路径写同样的标记，记录删除失败会回滚 order；
-- 护栏：会话 id 须匹配 `session-<uuid>`、裸 uuid 或桥接 id（不区分大小写：路由把输入归一为小写，`idVariants` 以小写生成查找变体并保留原始拼写供磁盘目录索引，tombstone 写入小写）；**运行中拒绝（409）**：级联删除与工作区删除在删第一个文件前预检将被删除的整棵级联（深度截断的尾部本就不删；工作区为全部成员的子代理森林），不会先删掉空闲子代再拒绝；级联深度上限 `MAX_CASCADE_DEPTH = 8`，超出以 `cascadeTruncated: true` 显式报告；仅驻留不拒绝（先 `flush` 再清盘）；路径必须落在预期根内；**符号链接一律拒删**；全走 Node `fs`，不经 shell；
-- 布局护栏：删除/脱敏前用宿主 `sessionPersistence.stat().location` 交叉核对日志位置；位置落在 `$DSH_HOME/sessions/` 之外、或不在待删目录内时以 **503 拒绝**（fail-closed，避免"清掉账目/改写旧文件但真实日志还在"）；无该 API 的老宿主跳过这项检查；
-- 目标不存在时仍幂等：session 返回 `ok` 并在报告里带 `existed: false`（客户端提示"原本已不存在"）；workspace 的 `workspaceRecordDeleted` 为 `false`，不会谎称删掉了记录；
-- 纯磁盘残留：目录存在但 header 与投影行都缺失的会话也会出现在列表（`headered: false`，客户端标记「仅磁盘日志」），可单独删除；其子代理归属无法判断；
-- **延迟残留自动收尾**：每次成功删除（含级联/工作区成员）会把 id 记入 `$DSH_HOME/state/dsh-session-purge/tombstones.json`。0.5.29 及更早把同一文件放在 `$DSH_HOME/storages/dsh-session-purge/`；0.5.30 首次读取会自动迁移（复制到新位置后删除旧文件）。下次插件实例的第一次 `/list` 会先对这些 id 重跑删除管线——正是宿主在退出时补写投影缓存行之后。用 `deletedAt < 本实例启动时间` 做进程栅栏：本次进程里刚删除的 id 不会被自己回收，避免与随后 shutdown 的补写竞争。全部收尾后自动移除 tombstone 文件（同进程新删除的记录会保留到下次启动）。文件损坏/不可读时**保留原文件不覆盖**，以 `tombstoneError` 上报；工作区删除的已删成员同样在 `finally` 中记录（部分失败/记录删除失败也不丢）。**0.5.23 之前成功删除的历史残留没有 tombstone，升级后仍需手动清一次**；
-- `live[]` 每项为 `{ sessionId, flushed, evicted, existed }`：`flushed: true && evicted: false` 表示宿主仍驻留该会话，客户端会提示彻底消失需重启；
-- TEMP 清扫按**内容归因**（目录内容提及会话 id 才删），受文件数/字节预算约束（超限报 `budgetHit`；预算中断时去重汇总 `tempSweepTotal` 也带 `budgetHit: true`，即使中断前已删过目录，客户端仍会提示可能还有残留）；整棵级联只扫一次，各会话 `tempSweep[].dirs` 之和可能大于实际删除数（客户端摘要用去重合计 `tempSweepTotal`）。重复删除（尤其批量）在同一插件实例内复用短 TTL 的文件内容缓存（32MB 上限），避免每次重读整棵临时树；2 秒内写过的文件不进缓存，保证刚写的内容按最新内容判定。临时目录被占用/权限不足而删不掉时不再让已完成的删除报错：计入 `tempSweepErrors`，客户端摘要提示「N 个临时输出目录未能删除（可能被占用，可稍后手动清理）」；
-- 「删除全部已归档」不新增路由：客户端对每个已归档 id 依次调用 `POST /api/session-purge/delete`，tombstone、级联、临时清扫与驻留处理与单会话删除完全一致；按条独立执行，不是事务；
-- 面板尺寸来源：宿主 `sessionPersistence.list()` 能给出会话的存储快照时，行大小取快照 `sizeBytes`（不递归遍历目录）；仅缓存记账行与纯磁盘残留行才现场遍历目录。删除报告里的 `freedBytes` 仍是删除前目录的实际字节数。
-
-## 脱敏语义
-
-实现为**有界、异步的两遍逐帧处理**。上限：单日志磁盘原字节与改写后落盘字节均 ≤64 MiB（先 `stat` 预检，超限不读入；读后复核原 buffer），全帧累计原始解压字节与脱敏文本字节各 ≤256 MiB，单帧原始解压/脱敏文本 ≤32 MiB，单行 UTF-8 字节 ≤8 MiB（`REDACT_MAX_LINE_BYTES`；脱敏前原文按 `line`、脱敏后文本按 `redacted-line` 分别计，跨帧拼装后的同一逻辑行整体计入，在 join 或 `JSON.parse` 前拒绝），帧数 ≤500000，暂存按 ≤1 MiB 合并且每次 `writeFile` 严格 ≤1 MiB（单个更大压缩帧按 `Buffer.subarray` 切片追加）。超限是该文件的失败（`PurgeError` status 413、中英 `message/messageEn`），`redactSession` 在报告条目写 `error/errorEn`，原文件字节不动、备份/暂存清理，其它文件继续。第一遍逐帧异步解压，不保留全日志 `segments`：按本帧字节的无损规则单遍替换并计数（完整值优先于同位置前缀、长值优先，后续规则不扫描已插入掩码，相同掩码命中数累加）；合法 UTF-8 帧直接经 `isUtf8` 快路径解码、替换（无替换复用原 segment）；帧边界切进多字节码点等非法 UTF-8 帧以严格 RFC 3629 的 `utf8SequenceLength` 拆成最大合法 UTF-8 游程与原始非法字节段，只对合法游程解码/替换/重编码，原始非法字节与边界片段原样复制（Pass 1/Pass 2 共用 `redactFrame`），不注入 U+FFFD。同时用 `StringDecoder`/行统计流式得到全局换行数与 JSON.parse 失败行数（每条流只保留一条尚未换行的行缓冲并受 8 MiB 单行硬上限约束，超限在 join/`JSON.parse` 前抛 `REDACT_LINE_TOO_LONG` 并转双语 413），用仅保留最长 secret−1 字符尾部的 watcher 检查真实最终字节流中的跨帧敏感值，并为每帧脱敏字节记录一枚 SHA-256；`afterSecrets.found` 无论是否发生替换都检查：无任何替换且无残留则原样返回（`changed:false`），不写备份/暂存；仅跨帧存在、逐帧规则无命中的敏感值在全局检查中被检出时同样以双语 500「脱敏后仍检测到敏感值，已放弃」拒绝，原文件不动。第二遍重新异步解压、按同一 `redactFrame` 规则复算替换、核对摘要一致后逐帧异步重压，按 ≤1 MiB 目标合并；`flushStaging` 用 `Buffer.subarray` 按 `writeChunkBytes`（下限为 1）切片写入，单压缩帧 >1 MiB 也拆成多次 ≤1 MiB 的 `writeFile`，首片带原权限与 `wx`、后续 `a`；备份仍整份写原始文件，不受此项约束；不再构造整份 `redactedSegments`/`after`/`written`。回读校验（暂存一次、原子重命名后的日志一次）重新逐帧异步解压，核对帧数、总文本字节、每帧 SHA-256，并流式检查敏感值绝迹；先报文本不一致再报敏感值残留。累计输出上限按解压后的真实字节计：`loadFrame` 与回读都仅在 `remaining < 0` 时拒绝，`remaining === 0` 时以 `maxOutputLength: 1` 探测，零输出的合法空 zstd 帧通过并完整保留，任何正输出帧（哪怕 1 字节）仍按 `output-total` 拒绝（回读阶段则按写回校验失败处理）。帧数与行结构不变，备份、暂存校验后原子替换、失败清理、rename 后失败回滚、成功删备份、`backupResidual/backupError` 与报告字段语义保持；替换规则未变（仅逐帧字节处理改为无损）。CPU 成本因多遍异步校验高于旧同步版；单行 8 MiB 硬上限把跨帧拼装行的同步 join/`JSON.parse` 工作限制在有界单行内，峰值内存约为一整份压缩日志缓冲（≤64 MiB，回读前释放）＋单帧解压/脱敏缓冲＋≤1 MiB 写入块＋每条统计流至多一条 ≤8 MiB 未换行缓冲。真正畸形字节原样保留成功，但单行字节统计与 watcher 按 `StringDecoder` 的 U+FFFD 解码视图工作（大量 `0xFF` 各按 3 字节 U+FFFD 计，可能比原始字节更早触及 8 MiB 限额；含字面 U+FFFD 的敏感值遇真实非法字节可能保守 500，不泄漏）。具体逐帧处理同时见 [README.md](../README.md) 的脱敏摘要。
-
-- **并发互斥与陈旧锁回收**：同一会话同一时刻只允许一个脱敏请求——进程内活跃集合 + `$DSH_HOME/state/dsh-session-purge/redact-locks/<小写 sessionId>.lock` 独占创建；第二个请求返回 409（中文 `reason` + 英文 `reasonEn`）。胜利者在成功或失败后由 `finally` 释放，释放仍校验自己的 `token`，不删新主人。锁文件含 `pid`/`acquiredAt`/`token`。陈旧判定只按 PID：有效 PID 存活则永不因年龄被抢；有效 PID 不存在则立即陈旧；损坏或没有可用 PID 的锁先给 5 秒新鲜写入窗口，过期后才可回收。回收按观察到的陈旧代隔离：有效锁用 `token:<token>`，损坏/无 token 用原文 SHA-256，取摘要为 guard key。guard 目录为 `<lock>.reclaim/`，文件名为确定性的 `<key>.<epoch>.guard`：回收者先把完整 JSON（`pid`、`epoch`、`guardToken`、`observed`）写唯一 temp，再 `link(temp, guardPath)` 原子发布，`EEXIST` 表示别人赢该 epoch。最高 epoch 的 owner PID 仍存活时其他回收者返回可重试 409；死 owner 的崩溃 guard 允许创建更高 epoch 接管；损坏/无法读取的 guard 返回带路径的 503。只有最高 epoch 且自己仍为最高者的回收者进入临界区，进入后重新读锁，仅当 identity 仍等于最初观察的陈旧代才 `rm`，随后以 `wx` 建自己的新锁；若普通请求抢先建了新锁，则不删对方、重读后按 409 结束。成功后清理该 key 的 guard 并尝试移除空目录；旧 token/损坏原文的 guard 不阻塞任何新代。兼容边界：guard 的原子发布依赖支持硬链接的文件系统（不支持时双语 500，不能自动回收）；死 PID 被无关活进程复用会保守返回 409 直至手动清理；损坏 guard 需手动清理；极端情况下持锁者写锁被暂停超过 5 秒的新鲜窗口仍属启发式边界。
-- **资源上限与错误隔离**：默认 `REDACT_MAX_LOG_BYTES=64 MiB`、`REDACT_MAX_OUTPUT_BYTES=256 MiB`、`REDACT_MAX_FRAME_BYTES=32 MiB`、`REDACT_MAX_LINE_BYTES=8 MiB`、`REDACT_MAX_FRAMES=500000`、`REDACT_WRITE_CHUNK_BYTES=1 MiB`，均作为常量测试可见。超限在读取前（磁盘）或逐帧解压/替换/行统计边界（单帧与累计输出、单行 UTF-8 字节、帧数、结果日志大小）被拒绝：不进入完成态、原日志不变，备份或暂存若已创建则清理；孤立文件失败不抛整次请求错误而是该条报告有双语 `error`/`errorEn`，其它日志继续。合法但任一单行 >8 MiB 的日志被双语 413 拒绝（不是删除）；恰达累计输出上限后的合法空 zstd 帧被接受并保留。单文件磁盘上限仅凭 `stat` 预检即可零读取拒绝，行统计只保留一条有硬上限的未换行缓冲，暂存每次写入 ≤1 MiB；巨量输入不再因无上限占用或整文件同步 zstd 阻塞宿主。已知边界：真正非法 UTF-8 字节保留，但行计数与 watcher 按 U+FFFD 解码视图（见上）；即使未超限，异步两遍逐帧校验的 CPU 也高于旧同步实现。
-- `secrets`：完整值（6–512 字符，至多 64 项）→ 掩码 `[REDACTED:xxxx…lenNN]`（保留前 4 位与总长）；6–8 位短值会泄露大半，建议改用 `prefixes` 或直接轮换；
-- `prefixes`：已知前缀（4–32 位 `[A-Za-z0-9_-]`，至多 64 项），保留前缀、清除其后连续的字母/数字/`_`/`-`；
-- 仅"运行中"拒绝（409）；对**当前在界面中打开（驻留）**的会话执行时对话框会给出警告（脱敏只改磁盘日志，界面可能仍显示旧内容），但不阻断——宿主不拦截（界面状态未验证）；
-- 依赖 Node ≥ 24.9 的 zstd API（DSH 0.2.2 基线；脱敏不再做运行时降级）。
-
-## 对话显示：自动展开与折叠（客户端）
-
-- **范围**：只处理两类候选——带自身折叠控件的 Think 行（`[data-variant="think"][data-state]`），以及 standard/compact「工作明细」模式下非平铺的活跃步骤分组头（`[data-step-process]` 且无 `data-group-expanded-mode`，头部含 `[data-shimmer]`）。运行中（`preparing`/`running`，或分组头仍活跃）且折叠的候选自动展开；已结算（`ok`/`error`/`stopped`，或分组头不再活跃）且仍展开的候选，只有由插件展开、未被读者接管且原生设置允许时才自动折叠。历史行、读者已打开的行、宿主自行重置的行不触碰。工具卡片（`data-tool`、`data-sample`、`data-program-call`）不点击、不追踪；即使人造节点同时带工具标记和 Think/分组标记，也在收集与判定前拒绝。
-- **手动与输入法优先**：点击或键盘激活候选自身的折叠控件才形成粘性手动接管，并立即释放归属；点击展开正文或链接不算。键盘焦点位于展开内容内时跳过折叠并释放归属。输入法组合期间暂缓一切自动点击，`compositionend` 后下一个宏任务补扫；未实际派发的点击不消耗额度。开关默认开启，以 `localStorage['dsh.session-purge.auto-disclosure']` 的 `'1'`/`'0'` 持久化，关闭后停止观察与自动点击，重新开启后继续尊重关闭期间的手动选择和组合状态。
-- **只读遵循原生工作步骤设置**：通过可选的 `ctx.get('configForms')` 获取共享服务，只读订阅 `ui-chat` ConfigForm（不进入硬依赖 `inject`，不写回、不复制控件）。归一化对照 DSH 0.3.0-rc.4 的 `TranscriptViewPolicy`：`compact`/`standard`/`detailed`/`verbose` 原样采用，旧值 `normal`/`expanded` 按 `detailed`；Desktop 缺省 `standard`、Web 缺省 `detailed`；缺失/非法展示值用平台默认，收起时机只接受 `completion`/`next-input`，缺失/非法按 `completion`。仅当模式不是 `verbose` 且时机为 `completion` 时允许折叠。`autoDisclosureNativePolicy(section, desktop)` 返回 `{ mode, collapseTiming, collapseAllowed }`。
-- **门控失败策略**：`configForms` 为 `null`/`undefined`，或 `get('ui-chat')` 返回未取得表单（`null`/`undefined`）时返回 `null`，插件保留旧行为；传入其他假值（如 `false`/`''`/`0`）或非空畸形服务、`get()`/属性访问抛错、非空表单缺 `getSnapshot` 时恒不允许折叠；`getSnapshot()` 抛错、`loading`、空快照、未知状态均不允许折叠。仅 `ready`/`unavailable` 使用快照 `value` 中最后已接受的值；`unavailable` 且从未接受值（`value === undefined`）时按平台默认。每个订阅者独立记录已见权限，只有有效允许值变化才通知运行时 `refresh()`，避免无关配置通知触发全量重扫。原生展示先乐观更新、再异步落 Host，而 ConfigForm 只反映已接受快照，因此回包前可能按旧值折叠一次，接受后立即按新值执行。
-- **整轮运行期间只展开（0.5.49）**：原生 DOM 存在运行状态 `[data-chat-running="true"]`（含结算时短暂 `data-holding` 的占位）时，运行时不会派发任何自动折叠点击，已结算的插件拥有项继续保留在 `tracked`；新运行行/活跃组仍按串行调度展开。MutationObserver 监听该属性及子树变化，只在运行状态由真转假时把仍跟踪的项重新入队，再按原生策略折叠；策略禁止折叠或旧宿主没有该标记时，不会因每批无关 DOM 变更重排全部跟踪项。这样不会在输出仍增长时触发原生 `keepAboveClosing` 的半屏底部留白。`verbose`/`next-input` 下仍始终禁用折叠并保留归属；宿主自行重置写入 `aria-expanded=false` 时照常释放归属。`tracked` 只引用当前挂载 DOM，随手动接管、关闭重开、节点卸载或销毁释放。
-- **串行调度与清理**：每个 `[data-chat-flow]` 列同时至多一个屏障，只由所属 `[data-conversation-scroll]` 的自身 `scrollend` 或 120 ms 一次性兜底释放；冷加载空列首批行到达时可重计一次，其它后到行/提交复用屏障不重置。任一次自动点击（展开或允许时的折叠）立即结束当前评估批，未评估候选留在 `pending`；任一 flow 存在点击屏障时全局禁止下一次自动点击。迟到的宿主折叠提交若命中仍处于 `closing` 的拥有项，从实际提交再起冷却；还有剩余尝试额度或最后一次折叠仍在 1 秒节流窗内时保留 `closing`，超过窗口的惰性重评释放。每项同一动作 1 秒间隔、最多 3 次派发尝试，成功展开重置折叠额度；节点移除立即释放。`stop()`/关闭开关清除屏障、队列和观察器，`dispose()` 另解除被动输入监听并清空跟踪。
-- **兼容边界**：以上聊天 DOM 属性、分组头和 `data-chat-running` 均为宿主内部契约而非公开 API。宿主升级后可能静默跳过（不抛错、不影响删除/脱敏面板）；升级 DSH 后应运行完整测试并做真实页面烟测。
-
-## 目录结构与接口
+### 来源与顺序
 
 ```
-dsh-session-purge/
-├── package.json          # 包清单：dsh.bundle.patch + dsh.client 声明
-├── cordis.patch.yml      # bundle 层：向 profile 插入插件行
-├── lib/index.js          # 宿主半：删除/脱敏管线 + 四个认证 Fetch 路由
-├── lib/client.js         # 客户端半：设置面板 / 脱敏对话框
-├── locale/{en,zh}.json   # 插件管理器的标题/描述元数据
-├── icon.svg              # 插件管理器图标
-├── docs/semantics*.md    # 本文件的两种语言版本
-├── test/purge.test.mjs   # 宿主半单元测试（假 ctx + 临时 DSH home）
-└── test/client.test.mjs  # 客户端半 headless 测试（bundle 契约 + 纯函数 + 最小假 DOM，无渲染器/真实浏览器）
+sessionQuery.listSessions()            会话/运行态/子代理图的统一枚举（缺失时回退 sessions + persistence）
+sessionProjectionCache                 header 校验后的标题/投影行
+sessionPersistence.list()/stat()       面板尺寸快照与日志位置交叉校验
+sessions / agents                      驻留对象 flush、存活 agent 占用判断
+storageDomain session_projcache        投影缓存域（另做磁盘文件兜底）
+storageDomain workspace / registry     工作区记录、归档/置顶集合
+$DSH_HOME/sessions/<projectKey>/<id>/  会话日志目录
+TEMP/dsh-{subprocess,spill,acl-skill,shell,workspace-changes}-*  工具输出临时目录
 ```
 
-四个路由注册在 `ctx.connection.fetch`，由 DSH 统一执行 Host/Origin 校验、浏览器/API Peer 认证，并且只允许 owner Peer 调用；插件不再维护自己的 loopback/Origin 判断。
+对每个会话（子代理先于父节点、广度优先、深度上限 `MAX_CASCADE_DEPTH=8`）：
+
+1. 预检运行态：单个/工作区删除先检查整棵将被处理的树（工作区含全部成员及其子代理森林），有运行中即整体 409；不先删空闲子代。工作区优先调 `workspaceRegistry.delete()`，无该服务才降级写版本守卫文件并在失败时回滚。
+2. `sessions.flush` 驻留对象；若仍有 agent 占有则不驱逐并在报告中标注驻留。符号链接和越出根目录的路径拒绝；用 `stat().location` 与待处理目录交叉校验，不符（含在 sessions 根外）以 503 拒绝。
+3. 删日志目录并验证不存在，清理投影/工作区域与文件（含 pinned/archive 等引用），记录临时清扫；`purgeOne` 可重试幂等，目标本已不存在时 `existed:false` 且不谎报释放。
+4. 写 tombstone 并 `ctx.emit('api-session/removed')` 通知刷新。工作区记录只有全部成员成功后才删；部分失败保留记录并报告 `failures[]`。
+
+### Tombstone 与延迟收尾
+
+- 成功删除把规范小写 id 记入 `$DSH_HOME/state/dsh-session-purge/tombstones.json`；旧版在 `$DSH_HOME/storages/dsh-session-purge/tombstones.json`，首次读取成功时迁移。原子写保留旧权限，损坏/读取失败保留原文件并报 `tombstoneError`（文件可读但写失败也报告）。
+- 新插件实例首次 `/list` 先重放 `deletedAt < 实例启动时间` 的记录：仍运行则保留并报告；日志/记账/驻留都清洁时仅遗忘；否则重跑删除管线，宿主仍驻留则保留。本进程刚写入的新记录不会当次回收。列表响应 `housekeeping` 为 `{checked,cleaned,removed,remaining,problems,retry}`；`retry:true` 表示下次 `/list` 可再尝试（如服务未就绪/写回失败）。
+- 纯磁盘残留：无 header/投影的目录仍列出（`headered:false`），可单删；父会话已不存在的孤儿子代理可列出单删。无法归属其它会话或父仍存在的子代理不直接列在面板。
+
+### TEMP 清扫
+
+- 目录名仅接受 `dsh-subprocess-*`、`dsh-spill-*`、`dsh-acl-skill-*`、`dsh-shell-*`、`dsh-workspace-changes-*`。以 latin1 读取普通文件并检查是否提及任一待删 id/变体；命中的整个目录删除，不区分子文件归属。符号链接跳过。
+- 整棵树只扫描一次（跨级联去重）。单次纯扫描预算 `SWEEP_MAX_FILES=4000`、`SWEEP_MAX_TOTAL_BYTES=512 MiB`、深度 10、单文件 `>32 MiB` 跳过且不计预算；超预算设 `budgetHit:true` 并报告可能残留。目录不可删计入 `tempSweepErrors`，不让已完成的删除报 500。
+- 进程内按 path+size+mtime 缓存完整文本，容量 32 MiB、TTL 60 秒；mtime 距今不足 2 秒的文件不缓存/不复用缓存，避免同时间戳内的改写被误判。每个递归目录写错/读失败跳过，继续其它目录。
+
+### 已归档批量删除
+
+纯客户端：范围固定为面板数据集中全部带「已归档」的会话，与搜索、筛选无关；按列表顺序逐条调用单会话 `/delete`，同一时刻一个请求，可在当前请求完成后停止。运行中的跳过并报告，驻留的照删；结果不是事务，分别计数已删、原本不存在、未处理、跳过与失败。无新路由。
+
+## 脱敏
+
+### 规则与输入
+
+- 只拒绝运行中会话（409）；驻留界面只警告。输入 `secrets`（完整值 6–512 字符、至多 64 项，支持任意可编码为 UTF-8 的字符）与 `prefixes`（4–32 位 `[A-Za-z0-9_-]`、至多 64 项）。
+- `secrets` 掩码形如 `[REDACTED:xxxx…lenNN]`（保留前 4 字符与总长度），6–8 位短值会泄露大半，建议改用前缀或轮换。前缀模式保留前缀本体，匹配其后至少一个 `[A-Za-z0-9_-]` 并替换为 `[REDACTED]`。
+- 每次对一帧文本只做一次交替正则（长值/长前缀优先）；完整值在同位置优先于前缀；只处理原始帧文本，不回头扫描已插入掩码，相同掩码计数累加。日志按原文匹配，JSON 转义后的引号/反斜杠/换行不会匹配到原值。
+- 仅在 `stat` 大小和读取后实际大小都不超过单日志上限时读取；空/无 zstd 帧的旧文件不改写，条目带 `note/noteEn`。真正畸形 UTF-8 字节原样保留，合法码点游程独立解码/替换/重编码；跨帧只存在的敏感值会被全局 watcher 检出并整份拒绝（500），不会误报无匹配。
+
+### 上限与失败隔离
+
+| 常量 | 默认 | 语义 |
+|---|---:|---|
+| `REDACT_MAX_LOG_BYTES` | 64 MiB | 输入文件大小与压缩后结果大小 |
+| `REDACT_MAX_OUTPUT_BYTES` | 256 MiB | 累计解压原始字节与累计脱敏文本字节各自上限 |
+| `REDACT_MAX_FRAME_BYTES` | 32 MiB | 单帧解压/脱敏输出 |
+| `REDACT_MAX_LINE_BYTES` | 8 MiB | 每条逻辑行的 UTF-8 字节，原文/脱敏后分别计，跨帧拼装在 join/解析前检查 |
+| `REDACT_MAX_FRAMES` | 500000 | 输入/回读帧数 |
+| `REDACT_WRITE_CHUNK_BYTES` | 1 MiB | 暂存合并目标，也是单次 `writeFile` 严格上限 |
+
+超限对单个文件返回双语 413 语义错误（条目 `error/errorEn`），原文件不动、其它文件继续。累计输出恰达上限后，合法空 zstd 帧仍保留；任何非空尾帧拒绝。所有解压/压缩均为 Node ≥24.9 原生异步 API。
+
+### 两遍处理与写回
+
+1. 逐帧异步解压第一遍：统计原始文本换行/JSON 解析失败、执行逐帧替换计数、计算每帧脱敏后字节的 SHA-256、更新全局 secret watcher（保留 `最长 secret - 1` 的跨块尾部）。行统计用 `StringDecoder`，超单行上限立即 413。
+2. 若结构统计变化或最终文本仍有敏感值（含仅跨帧匹配）则拒绝且原文件不动；无任何替换时直接返回 `changed:false`，不建备份/暂存。
+3. 有替换时先写同目录 `<file>.dsh-session-purge.bak` 原文备份，再逐帧重新解压、按同一无损规则复算并比较 SHA-256，逐帧压回 zstd 并分块写入唯一暂存 `<file>.<pid>.<time>.<rand>.dsh-session-purge.tmp`（首片 `wx` + 原权限，后续 `a`，每次写入 ≤ chunk 上限）。临时重压结果内存不保留整份日志。
+4. 对暂存完整异步回读校验帧数/字节总量/每帧摘要/敏感值残留；重命名前失败只清理暂存与备份，原日志未动。通过后原子替换原日志并再次回读校验；替换后的校验失败从备份恢复原文件。回读失败若备份恢复也失败，错误指明保留备份路径。
+5. 写回成功后删除备份；删除失败**不回滚**已脱敏文件，条目带 `backupResidual`（路径）和 `backupError`（原因）。摘要字段：`files[{file,changed,frames,bytesBefore,bytesAfter,replacements,note?,noteEn?,backupResidual?,backupError?,error?,errorEn?}]`、`changedFiles`、`totalReplacements`、`failures`、`backupsResidual`。
+6. 内存约为一整份输入压缩缓冲（≤64 MiB，回读前释放）+ 单帧缓冲 + 最多一整条未换行行缓冲（≤8 MiB）+ 1 MiB 写入块；两遍解压/重压/回读比旧同步单遍更耗 CPU。强杀进程可能留下含明文 `.bak/.tmp`，不会自动清理。非法 UTF-8 字节保留时行统计/watcher 按 U+FFFD 解码视图工作，大量非法字节可能提前触发行上限。
+
+### 并发锁
+
+- 进程内 `activeRedactions` 集合 + 跨进程 `$DSH_HOME/state/dsh-session-purge/redact-locks/<小写 id>.lock`。内容 JSON 含 `pid`、`acquiredAt`、`token`；`wx` 独占创建，第二个并发请求 409。释放校验自身 token，不删除新主人。
+- 活性只按 PID：记录的 PID 存活则锁即使很老也不可回收。PID 已死或无有效 PID（损坏/缺字段/无 token）的锁，后者需文件年龄超过 5 秒新鲜窗才可回收。
+- 回收用按观察到的陈旧代隔离的 guard：有效锁 key 为 `token:<token>`，否则为原字节 SHA-256；guard 文件 `<lock>.reclaim/<key>.<epoch>.guard`，先写唯一临时 JSON 再 `link` 原子发布。并发回收同一代只有一个 epoch 赢家；活 guard 的 owner 仍存活时返回可重试 409，死 owner 的 guard 可被更高 epoch 接管，无法读取/冲突的 guard 返回 503。赢家进入后重新读锁并确认仍是观察到的陈旧代，才 `rm` 旧锁并以 `wx` 建新锁；迟到者绝不删除新锁。成功后清理该 key 的 guard 并尝试删空目录。硬链接不可用/损坏 guard 不能自动回收，需人工处理；PID 复用会保守阻止回收。
+
+## 对话显示：自动展开与折叠
+
+### 候选与决策
+
+- 仅候选：`[data-variant="think"][data-state]` 的可折叠 Think 行；以及非平铺步骤分组 `[data-step-process]:not([data-group-expanded-mode])` 内 `button[data-process-activity][aria-expanded]`。任何带 `data-tool`、`data-sample`、`data-program-call` 的节点（包括人造重叠 Think/分组）在收集、读取和手动接管前都被拒绝；平铺组、历史/不可折叠行、其它工具或命令状态行不处理。
+- Think 的 `data-state`：`preparing`/`running` 活跃，`ok`/`error`/`stopped` 已结算。分组用头部控件内是否有 `[data-shimmer]` 映射为活跃/已结算。控件 `aria-expanded` 必须严格 `'true'`/`'false'`；控制形状不符即释放归属。
+- 活跃 + 收起 → `expand`；已结算 + 展开且 `owned:true` → `collapse`；其他 null。1 秒内同动作不重试，`attempts ≥3` 不再派发。只有实际 `click()` 成功返回计数（不抛错且控件非 disabled）；点击确认展开后重置计数，让后续折叠有独立预算。第三次后仍未确认即把节点加入弱引用 `exhausted` 并移除 `tracked`，此后该元素不再自动点击或取得归属，直到销毁/元素回收。
+
+### 所有权与宿主提交
+
+运行时用 `WeakSet readerOwned` 记录手动接管，`WeakSet exhausted` 记录耗尽，两个都不强引用 DOM。`tracked: Map<row, entry>` 仅保存当前可能需要后续动作的元素：
 
 ```
-GET  /api/session-purge/list             → { ok, sessions: [...], housekeeping }（行含 workspaceId / workspace / headered；housekeeping 报告本次自动收尾的 checked / cleaned / removed / remaining / problems / retry，removed 是实际清掉残留的条数，retry 表示下次 /list 会再试）
-POST /api/session-purge/delete           → { sessionId } → { ok, sessionId, deleted[], freedBytes, projRows, wsRefs, tempSweep[], tempSweepTotal, tempSweepErrors, live[], descendants[], cascadeTruncated, existed }；延迟收尾记录写入失败时另带 tombstoneError
-POST /api/session-purge/delete-workspace → { workspaceId } → { ok, sessionId (=workspaceId), workspaceId, workspaceTitle, deleted[], failures[], freedBytes, projRows, wsRefs, tempSweep[], tempSweepTotal, tempSweepErrors, live[], workspaceRecordDeleted, cascadeTruncated }；部分失败时不删工作区记录，延迟收尾记录失败时另带 tombstoneError
-POST /api/session-purge/redact           → { sessionId, secrets?, prefixes? } → { ok, sessionId, files[], changedFiles, totalReplacements, backupsResidual, failures }
+entry = { owned, awaitingExpand, attempts, lastAction, lastAttemptAt }
 ```
 
-错误响应（列表/删除/工作区/脱敏）为 `{ ok: false, reason, reasonEn }`：`reason` 为中文，`reasonEn` 为插件显式错误的英文版本（含记账/工作区问题明细）；非插件预期异常透传底层错误文本。脱敏报告的 `files[]` 条目失败时带 `errorEn`，未检测到帧时带 `noteEn`。锁文件位于 `$DSH_HOME/state/dsh-session-purge/redact-locks/`（每条会话一个 `.lock`），不属于会话语料。
+- 派发 expand 时 `awaitingExpand=true`；下一次读取若 `aria-expanded=true`，转为 `owned=true`、`attempts=0`；若宿主同步/迟到提交为 false，则保留等待（消耗尝试预算）。`owned` 的项在读取到 `aria-expanded=false` 时立即删除条目，视作宿主折叠/重置或我们折叠已提交。
+- 派发 collapse 时保留 `owned`；同步或迟到提交 `aria-expanded=false` 后删除。第三次发出后仍未看到提交则进入 `exhausted` 并删除，不再重试。
+- 行/控件失格、`readerOwned`、节点移出 DOM（含整棵包装移除）、插件 `dispose` 均释放条目。`stop`/关闭开关会清空全部 `tracked` 和 `pending`，不再保留关闭前的归属；被动监听仍持续记录手动/IME 状态。
+
+### 触发、门控与交互
+
+- `MutationObserver` 监听子树 childList 及属性 `data-state`、`data-expanded`、`aria-expanded`、`data-shimmer`、`data-group-expanded-mode`、`data-chat-running`、`data-variant`、`data-tool`、`data-sample`、`data-program-call`。增删节点、属性变化及被跟踪节点自身变化进入 `pending`，合并到一个微任务评估整批候选；原生策略变为允许时 `refresh()` 重排 `tracked`。无 `requestAnimationFrame`、轮询/冷却计时器、`scrollend` 或滚动位置读写；仅 IME 收尾使用一次宏任务。
+- 整轮标记 `[data-chat-running="true"]`（含 `data-holding`）存在时任何折叠点击都被跳过，归属保留；`MutationObserver` 记录上一次状态，只在真→假转换时把所有 `tracked.keys()` 重新入队。旧宿主完全没有标记时按无运行期门控的旧行为在结算后折叠。该查询作用于整个运行时根节点，多聊天视图并存时属全局门控。
+- 折叠前读取可选原生门控 `env.collapseAllowed()` 严格为 `true` 才行动。`startAutoDisclosure` 经 `autoDisclosureNativeGate(configForms)` 创建：`configForms` 缺失/null 或 `get('ui-chat')` 返回 null → `null` 表示旧宿主兼容、允许折叠；传入假值/畸形服务、getter 抛错、无 `getSnapshot` 等 → 恒拒绝。初始及每次原生订阅通知时读取快照：仅 `status==='ready'` 或 `'unavailable'` 可取 `value`；其它/抛错/畸形一律暂时 `false` 直到有效快照恢复。`autoDisclosureNativePolicy`：Desktop 缺省 `standard`、Web 缺省 `detailed`，`compact/standard/detailed/verbose` 原样，旧 `normal/expanded` 按 `detailed`；`collapseTiming` 仅认 `completion`/`next-input`，非法按 `completion`。仅 mode 非 `verbose` 且 timing 为 `completion` 时允许折叠。多个监听者共享一次原生 `subscribe`，仅有效权限变化时逐一通知（无监听时退订）；`runtime.refresh()` 只重排 `tracked`。原生设置界面先优化本地显示，共享表单在 Host 接受后更新，因此接受前可能按旧快照动作。
+- 手动接管：捕获文档冒泡阶段的 `click` 与 `keydown`（`Enter`/`Space`）。目标必须位于候选自己的 disclosure header/row 或 `button[data-process-activity]`，且目标等于或包含于该候选实际控件；正文链接、附件、`stopPropagation` 的内部动作不算。命中则加入粘性 `readerOwned` 并释放条目。`autoClicking` 标志确保插件自己的合成点击不被当手动。
+- 焦点：普通 Think 控件不预聚焦；点击任意控件后若活动焦点被宿主移动，立即尽量恢复先前焦点（`preventScroll`），无可恢复焦点则 blur。点击步骤组头前另以 `preventScroll` 预聚焦该按钮，使宿主 `onClick` 内的 `focus()` 不再滚动；恢复逻辑在 `finally`，宿主 handler 抛错也执行。正文已有键盘焦点时跳过折叠并释放归属。
+- IME：`compositionstart` 置组合中，期间所有自动点击（及焦点移动）延后。`compositionend` 后仍保持调度阻塞，并用 `setTimeout(run, 0)` 一次性宏任务收尾，确保宿主/编辑器自身的 `compositionend` 处理结束后才重扫；浏览器可能在监听器之间执行微任务检查点，不能仅靠微任务。递增的组合代次令新组合、关闭/重新启用或销毁前埋下的旧任务失效。开关关闭期间的组合与手动状态由常驻被动监听记录。`dispose` 移除监听、断开观察器并清空全部状态。
+
+## 目录与接口
+
+```
+lib/index.js         宿主：删除/脱敏/锁
+lib/client.js        客户端：面板/脱敏对话框/自动展开运行时
+locale/{en,zh}.json  标题与描述
+docs/semantics*.md   本契约
+test/                宿主与客户端 Node 测试
+scripts/self-check.mjs  包表面、元数据、文档计数
+```
+
+四个路由注册在 `ctx.connection.fetch`（由 DSH 做认证与来源校验，仅 owner Peer）：
+
+```
+GET  /api/session-purge/list             → { ok, sessions[], housekeeping }
+POST /api/session-purge/delete           { sessionId } → 报告（deleted[],freedBytes,projRows,wsRefs,tempSweep[],tempSweepTotal,tempSweepErrors,live[],descendants[],cascadeTruncated,existed,tombstoneError?）
+POST /api/session-purge/delete-workspace { workspaceId } → 报告（deleted[],failures[],freedBytes,...,workspaceRecordDeleted,cascadeTruncated,tombstoneError?）
+POST /api/session-purge/redact           { sessionId, secrets?, prefixes? } → { ok, sessionId, files[], changedFiles, totalReplacements, backupsResidual, failures }
+```
+
+错误响应 `{ ok:false, reason, reasonEn }`；`reason` 中文、`reasonEn` 为该插件显式错误的英文版，非预期异常透传为 500。路由对 id 做小写规范化和格式校验（UUID、`session-<uuid>`、`qqb-p-<QQ>-<hex32>`），工作区 id 限 200 字符且不含换行。锁/guard 属于状态目录，不属于会话数据。

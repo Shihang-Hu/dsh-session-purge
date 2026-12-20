@@ -1,6 +1,6 @@
 {
   "name": "dsh-session-purge",
-  "version": "0.5.49",
+  "version": "0.6.0",
   "description": "Permanently purge sessions by workspace or redact logs in place, with batch cleanup for archived sessions and automatic expansion of running reasoning and step groups.",
   "type": "module",
   "license": "MIT",

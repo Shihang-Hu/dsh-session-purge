@@ -3,6 +3,13 @@
 > 自 0.3.4 起按版本倒序；每条只保留用户可见变化、兼容性与关键验证边界，完整实现和验证过程见 git 历史。
 > 未注明「需重启」的版本为纯客户端或文档改动，重载页面即可生效；改动宿主半的版本需重启客户端一次。
 
+## 0.5.49 — 精简设置文案；整轮运行期间只展开不折叠
+
+- 设置页「对话显示」开关标题缩为「运行中自动展开思考与步骤分组」，说明缩为「运行中的思考行和活跃步骤分组会自动展开；结束后是否自动收起，取决于原生工作步骤相关设置。手动操作优先，工具调用不参与。」英文界面、`locale` 元数据、包描述同步精简；完整边界留在 README 与语义文档。
+- 修复长轮次中“贴底跟随停止”的观感：在真实桌面渲染器上做只读探针，250 秒、26 次插件自动点击内 `data-chat-following-tail` 始终为真、`scrollTop` 始终等于底部（gap=0），但中途折叠使原生 `keepAboveClosing` 最多预留 400px 底部折叠留白，新输出先填入留白，看起来像停跟。现在检测到原生 `[data-chat-running="true"]`（含结算时短暂 holding）时只自动展开，不派发折叠点击，保留归属；MutationObserver 监听 `data-chat-running`，整轮结束后把仍拥有的项重新入队再按原生策略折叠。旧宿主没有该标记时行为不变；原生设置仍通过可选 `configForms` 只读接入，不复制或重写宿主控件与整轮过渡。
+- 门控精简与加固：仅 `ready`/`unavailable` 快照参与判断，空快照、未知状态、`loading`、读取异常和结构畸形均保守停用折叠；只在有效 `collapseAllowed` 变化时通知运行时，且多个订阅者各自记录已见权限，避免无关配置通知触发全量重扫。`startAutoDisclosure` 对存在的假值或畸形 `configForms` 一律 fail-closed，不再因真值判断误退回旧自动折叠；抛错的 `get`/`getSnapshot`/`subscribe` getter 被捕获，`ctx.get('configForms')` 抛错也按拒绝处理；折叠门控回调非严格 `true` 同样保守拒绝。运行状态仅在 `true→false` 转换时把所有 `tracked` 重新入队，非运行期无关 DOM 变更不会反复全量重排。补齐对应测试，README 的「对话显示」章节和双语文义文档大幅精简。
+- 验证：测试 160→163（客户端 55→58，宿主 105），`npm run verify` 通过 **163/163**，self-check 53 项。新增/扩展客户端回归：门控只在有效权限变化时通知且每个订阅者各自收到；畸形/空/未知状态快照、抛错 getter 均 fail-closed 并可经有效快照恢复；假值/畸形 `configForms` 不触发折叠；原生运行标记（含 holding）期间已结算的插件拥有行/组保持展开且新运行行继续展开，标记卸载或清除后只折叠插件拥有的项；非运行期无关变更不会重排全部跟踪项。另在隔离真实 DSH Web Host 0.3.0-rc.4 + Edge headless/CDP 中装入最终 `lib/client.js` 并走真实流式脚本模型（思考、两轮工具调用、长回答）复测：390 个采样跟随全程为真、最大 gap 0、spacer 始终 0，仅 3 次自动展开、0 次中途折叠，宿主整轮折叠正常（此前候选版本 416 个采样结果相同）。独立只读复核两轮，指出并修正转换式入队、畸形 getter、多订阅者等边界后最终 PASS。该实测为脚本模型与 headless 浏览器，不是真实模型或原生 Electron 人工验收。
+
 ## 0.5.48 — 自动折叠遵循原生工作步骤展示与收起时机
 
 - 只读接入原生偏好：客户端通过可选的 `ctx.get('configForms')` 取得共享配置服务，从 `ui-chat` ConfigForm 读取并订阅已接受的 `transcriptView` 与 `collapseTiming`；不把 `configForms` 加入硬依赖 `inject`，不写回、不复制原生四档/两档设置界面，也不重写整轮折叠、`next-input` 延后过渡或宿主内部状态重置。归一化对照安装版 DSH 0.3.0-rc.4 的 `TranscriptViewPolicy`：Desktop 缺省 `standard`、Web 缺省 `detailed`，旧值 `normal`/`expanded` 按 `detailed`，未知/缺失展示值与非法/缺失收起时机用平台/`completion` 默认。

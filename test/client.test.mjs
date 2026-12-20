@@ -707,12 +707,12 @@ test('the panel follows the interface language for copy and summaries', () => {
   assert.equal(en.tr('会话清理'), 'Session cleanup')
   assert.equal(en.tr('not a dictionary key'), 'not a dictionary key')
   assert.equal(
-    en.tr('运行中自动展开思考与步骤分组头；原生允许时完成后自动折叠（工具调用不自动展开）'),
-    'Auto-expand reasoning and step-group headers while running; auto-collapse when finished only where native settings allow (tool calls are never auto-expanded)',
+    en.tr('运行中自动展开思考与步骤分组'),
+    'Auto-expand reasoning and step groups while running',
   )
-  assert.match(
-    en.tr('开启后，运行中的思考行出现即自动展开；为露出组内思考，活跃的步骤分组头也会自动展开；工具调用卡片不会被自动展开或收起。只有原生「工作步骤展示」不是「完全展开」且「工作步骤收起时机」为「回答结束后」时，插件才会在自己展开的行或分组结束时自动收起；选择「完全展开」或「下次有新消息时」时只自动展开、不自动收起，之后的重置或折叠由宿主决定。插件只自动收起由自己展开且未被你手动点击或按键操作过的行与分组，你的操作始终优先；输入法组合输入期间暂缓自动操作。'),
-    /any later reset or fold is left to the host/,
+  assert.equal(
+    en.tr('运行中的思考行和活跃步骤分组会自动展开；结束后是否自动收起，取决于原生工作步骤相关设置。手动操作优先，工具调用不参与。'),
+    'Running reasoning rows and active step groups expand automatically. Whether they collapse after finishing depends on the native work-details settings. Manual actions win; tool calls are not included.',
   )
 
   assert.equal(zh.deleteSummary('s1', { existed: false }), '会话 s1 原本已不存在，未做改动')
@@ -865,7 +865,7 @@ test('the cleanup panel renders the conversation display switch as its bottom bl
   assert.notEqual(checkbox, undefined, 'the cleanup panel must render the display checkbox')
   assert.equal(checkbox.props.checked, true, 'default on')
   assert.equal(typeof checkbox.props.onChange, 'function')
-  const labelIndex = leaves.indexOf('运行中自动展开思考与步骤分组头；原生允许时完成后自动折叠（工具调用不自动展开）')
+  const labelIndex = leaves.indexOf('运行中自动展开思考与步骤分组')
   const titleIndex = leaves.indexOf('对话显示')
   const resetIndex = leaves.indexOf('重置页面 UI 布局')
   assert.notEqual(labelIndex, -1, 'the checkbox label is rendered')
@@ -873,11 +873,13 @@ test('the cleanup panel renders the conversation display switch as its bottom bl
   assert.notEqual(resetIndex, -1, 'the layout reset block is still rendered')
   assert.ok(resetIndex < titleIndex, 'the conversation display block comes after the layout reset block')
   assert.ok(titleIndex < labelIndex, 'the block title precedes its checkbox label')
-  const explanation = leaves.find((text) => text.startsWith('开启后，运行中的思考行'))
+  assert.ok(leaves[labelIndex].length <= 24, 'the switch title stays short')
+  const explanation = leaves.find((text) => text.startsWith('运行中的思考行和活跃步骤分组'))
   assert.notEqual(explanation, undefined, 'the explanation sentence is rendered too')
-  assert.match(explanation, /工具调用卡片不会被自动展开或收起/)
-  assert.match(explanation, /「回答结束后」/)
-  assert.match(explanation, /「完全展开」或「下次有新消息时」时只自动展开、不自动收起/)
+  assert.ok(explanation.length <= 80, 'the settings description stays concise')
+  assert.match(explanation, /手动操作优先/)
+  assert.match(explanation, /工具调用不参与/)
+  assert.doesNotMatch(explanation, /完整展开|下次新消息|输入法/)
   assert.equal(
     leaves.some((text) => text.includes('思考与工具调用')),
     false,
@@ -1112,7 +1114,12 @@ function makeFakeDom() {
       this.active = true
     }
     disconnect() { this.active = false; if (this.document?.observer === this) this.document.observer = null }
-    record(record) { if (this.active) this.callback([record], this) }
+    record(record) {
+      if (!this.active) return
+      const filter = this.options?.attributeFilter
+      if (record.type === 'attributes' && Array.isArray(filter) && !filter.includes(record.attributeName)) return
+      this.callback([record], this)
+    }
   }
 
   const document = new FakeDocument()
@@ -1267,24 +1274,33 @@ test('the native preference gate waits while loading, follows accepted snapshots
   assert.equal(gate.collapseAllowed(), false, 'unknown policy while loading never causes premature collapse')
   let notifications = 0
   const unsubscribe = gate.subscribe(() => { notifications += 1 })
+  assert.equal(notifications, 0, 'subscribing does not announce an unchanged loading state')
   const emit = (next) => {
     snapshot = next
     for (const listener of [...listeners]) listener()
   }
   emit({ status: 'ready', value: { transcriptView: 'verbose', collapseTiming: 'completion' } })
-  assert.equal(notifications, 1)
+  assert.equal(notifications, 0, 'loading→ready with collapse still forbidden is not an effective change')
   assert.equal(gate.collapseAllowed(), false)
   emit({ status: 'ready', value: { transcriptView: 'detailed', collapseTiming: 'next-input' } })
-  assert.equal(notifications, 2)
+  assert.equal(notifications, 0, 'switching between two suppressing policies does not rescan')
   assert.equal(gate.collapseAllowed(), false)
   emit({ status: 'ready', value: { transcriptView: 'detailed', collapseTiming: 'completion' } })
+  assert.equal(notifications, 1, 'the first permissive snapshot notifies the runtime')
+  assert.equal(gate.collapseAllowed(), true)
+  emit({ status: 'ready', value: { transcriptView: 'compact', collapseTiming: 'completion' } })
+  assert.equal(notifications, 1, 'a different permissive mode keeps the same effective permission')
   assert.equal(gate.collapseAllowed(), true)
   emit({ status: 'unavailable', value: { transcriptView: 'verbose', collapseTiming: 'completion' } })
+  assert.equal(notifications, 2, 'losing permission notifies once')
   assert.equal(gate.collapseAllowed(), false, 'an unavailable form keeps its last accepted restrictive value')
   emit({ status: 'unavailable', value: undefined })
+  assert.equal(notifications, 3, 'falling back to permissive defaults notifies once')
   assert.equal(gate.collapseAllowed(), true, 'an unavailable form with no accepted value falls back to platform defaults')
   unsubscribe()
   assert.equal(listeners.size, 0)
+  emit({ status: 'ready', value: { transcriptView: 'verbose', collapseTiming: 'completion' } })
+  assert.equal(notifications, 3, 'an unsubscribed listener is not notified')
 
   assert.equal(autoDisclosureNativeGate(null), null)
   assert.equal(autoDisclosureNativeGate(undefined), null)
@@ -1301,9 +1317,102 @@ test('the native preference gate waits while loading, follows accepted snapshots
   assert.equal(broken.collapseAllowed(), false)
 })
 
+test('the native preference gate fails closed on malformed snapshots and recovers on valid updates', () => {
+  const { autoDisclosureNativeGate } = loadBundle({ hasDocument: false }).plugin.__internals
+  let snapshot = null
+  const listeners = new Set()
+  let unsubscribed = 0
+  const gate = autoDisclosureNativeGate({
+    get: () => ({
+      getSnapshot: () => snapshot,
+      subscribe(listener) {
+        listeners.add(listener)
+        return () => { listeners.delete(listener); unsubscribed += 1 }
+      },
+    }),
+  })
+  let notifications = 0
+  const unsubscribe = gate.subscribe(() => { notifications += 1 })
+  assert.equal(listeners.size, 1)
+  for (const malformed of [null, undefined, {}, 'ready', { status: 'unknown', value: { transcriptView: 'detailed', collapseTiming: 'completion' } }]) {
+    snapshot = malformed
+    for (const listener of [...listeners]) listener()
+    assert.equal(gate.collapseAllowed(), false, `malformed snapshot must not permit collapse: ${JSON.stringify(malformed)}`)
+  }
+  assert.equal(notifications, 0, 'staying fail-closed emits no spurious permission change')
+  snapshot = { status: 'ready', value: { transcriptView: 'standard', collapseTiming: 'completion' } }
+  for (const listener of [...listeners]) listener()
+  assert.equal(gate.collapseAllowed(), true, 'a valid ready snapshot recovers')
+  assert.equal(notifications, 1)
+  snapshot = { status: 'unavailable', value: undefined }
+  for (const listener of [...listeners]) listener()
+  assert.equal(gate.collapseAllowed(), true, 'an unavailable form without an accepted value still uses platform defaults')
+  assert.equal(notifications, 1)
+  unsubscribe()
+  assert.equal(listeners.size, 0)
+  assert.equal(unsubscribed, 1)
+
+  // Structural breakage cannot subscribe; read failures remain fail-closed.
+  let getterCalls = 0
+  const structural = autoDisclosureNativeGate({
+    get: () => ({
+      getSnapshot: () => ({ status: 'ready', value: { transcriptView: 'detailed', collapseTiming: 'completion' } }),
+      subscribe: undefined,
+    }),
+  })
+  assert.equal(structural.collapseAllowed(), true)
+  assert.equal(typeof structural.subscribe(() => { getterCalls += 1 }), 'function')
+  assert.equal(getterCalls, 0)
+  const unavailable = autoDisclosureNativeGate({
+    get: () => ({ getSnapshot: () => ({ get status() { throw new Error('broken snapshot') } }) }),
+  })
+  assert.equal(unavailable.collapseAllowed(), false)
+
+  const hostileService = Object.defineProperty({}, 'get', { get() { throw new Error('hostile getter') } })
+  const hostileForm = Object.defineProperty({}, 'getSnapshot', { get() { throw new Error('hostile getter') } })
+  const hostileSubscribe = Object.defineProperty({
+    getSnapshot: () => ({ status: 'ready', value: { transcriptView: 'detailed', collapseTiming: 'completion' } }),
+  }, 'subscribe', { get() { throw new Error('hostile getter') } })
+  for (const service of [{ get: () => hostileForm }, { get: () => hostileSubscribe }]) {
+    let unsafe
+    assert.doesNotThrow(() => { unsafe = autoDisclosureNativeGate(service) }, 'hostile accessors are caught, not thrown')
+    assert.equal(unsafe.collapseAllowed(), false, 'hostile accessors fail closed')
+    assert.equal(typeof unsafe.subscribe(() => {}), 'function')
+  }
+  assert.doesNotThrow(() => autoDisclosureNativeGate(hostileService))
+  assert.equal(autoDisclosureNativeGate(hostileService).collapseAllowed(), false)
+
+  // Each subscriber owns its own last-seen permission, so a shared form
+  // update reaches every listener rather than only the first one.
+  snapshot = { status: 'loading', value: undefined }
+  const multiListeners = new Set()
+  const multi = autoDisclosureNativeGate({
+    get: () => ({
+      getSnapshot: () => snapshot,
+      subscribe(listener) {
+        multiListeners.add(listener)
+        return () => multiListeners.delete(listener)
+      },
+    }),
+  })
+  let firstNotifications = 0
+  let secondNotifications = 0
+  const firstUnsubscribe = multi.subscribe(() => { firstNotifications += 1 })
+  const secondUnsubscribe = multi.subscribe(() => { secondNotifications += 1 })
+  snapshot = { status: 'ready', value: { transcriptView: 'standard', collapseTiming: 'completion' } }
+  for (const listener of [...multiListeners]) listener()
+  assert.deepEqual([firstNotifications, secondNotifications], [1, 1], 'one permission change notifies every subscriber')
+  snapshot = { status: 'ready', value: { transcriptView: 'verbose', collapseTiming: 'completion' } }
+  for (const listener of [...multiListeners]) listener()
+  assert.deepEqual([firstNotifications, secondNotifications], [2, 2])
+  firstUnsubscribe()
+  secondUnsubscribe()
+  assert.equal(multiListeners.size, 0)
+})
+
 test('the auto-disclosure runtime keeps owned rows and groups open under a suppressing policy, then collapses them after refresh', async () => {
   const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
-  const { document, makeRow, makeGroup, FakeMutationObserver } = makeFakeDom()
+  const { document, makeRow, makeGroup, FakeElement, FakeMutationObserver } = makeFakeDom()
   const settle = async () => { for (let i = 0; i < 240; i++) await Promise.resolve() }
   let allowed = false
   const think = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
@@ -1331,6 +1440,15 @@ test('the auto-disclosure runtime keeps owned rows and groups open under a suppr
   assert.equal(group.button.getAttribute('aria-expanded'), 'true')
   assert.deepEqual([think.clicks, inner.clicks, group.clicks], [1, 1, 1], 'no collapse click is dispatched')
   assert.equal(runtime.trackedCount, 3, 'the plugin retains ownership while folding is deferred')
+  let thinkReads = 0
+  const originalGetAttribute = think.root.getAttribute
+  think.root.getAttribute = function trackedRead(...args) {
+    thinkReads += 1
+    return originalGetAttribute.apply(this, args)
+  }
+  document.body.append(new FakeElement('div', {}, document))
+  await settle()
+  assert.equal(thinkReads, 0, 'unrelated mutations do not re-evaluate every tracked item while collapse is suppressed')
 
   allowed = true
   runtime.refresh()
@@ -1368,6 +1486,72 @@ test('the auto-disclosure runtime keeps owned rows and groups open under a suppr
   assert.equal(hostReset.toggle.getAttribute('aria-expanded'), 'false')
   assert.equal(runtime.trackedCount, 0, 'a row the host reset releases its ownership even while plugin collapse is suppressed')
   runtime.dispose()
+})
+
+test('the runtime defers collapses while the native turn is running and folds owned items after it ends', async () => {
+  const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
+  const { document, makeRow, makeGroup, FakeElement, FakeMutationObserver } = makeFakeDom()
+  const settle = async () => { for (let i = 0; i < 240; i++) await Promise.resolve() }
+  const runningStatus = new FakeElement('div', { 'data-chat-running': 'true', 'data-holding': '' }, document)
+  document.body.append(runningStatus)
+  const think = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
+  const group = makeGroup({ live: true })
+  const runtime = createAutoDisclosureRuntime({
+    document, MutationObserver: FakeMutationObserver, enabled: true, now: () => 130000,
+    defer: (run) => queueMicrotask(run), ...instantSettleEnv(),
+  })
+
+  await settle()
+  assert.equal(think.toggle.getAttribute('aria-expanded'), 'true', 'running Think rows still expand')
+  assert.equal(group.button.getAttribute('aria-expanded'), 'true', 'live groups still expand')
+  think.root.setAttribute('data-state', 'ok')
+  group.setLive(false)
+  await settle()
+  assert.deepEqual([think.clicks, group.clicks], [1, 1], 'a finished item is not collapsed mid-turn')
+  assert.equal(think.toggle.getAttribute('aria-expanded'), 'true', 'fold room is not requested while output is still arriving')
+  assert.equal(group.button.getAttribute('aria-expanded'), 'true')
+  assert.equal(runtime.trackedCount, 2, 'ownership is retained for the turn-end fold')
+
+  const next = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
+  await settle()
+  assert.equal(next.toggle.getAttribute('aria-expanded'), 'true', 'new running rows continue to expand during the turn')
+  assert.equal(next.clicks, 1)
+  next.root.setAttribute('data-state', 'ok')
+  await settle()
+  assert.equal(next.clicks, 1, 'the next item waits for the same turn end')
+  assert.equal(runtime.trackedCount, 3)
+
+  // The host keeps data-chat-running while holding the settled slot, then
+  // unmounts the status through a childList removal when the Turn closes.
+  document.body.removeChild(runningStatus)
+  await settle()
+  assert.deepEqual([think.clicks, group.clicks, next.clicks], [2, 2, 2], 'turn end collapses only plugin-owned items')
+  assert.equal(think.toggle.getAttribute('aria-expanded'), 'false')
+  assert.equal(group.button.getAttribute('aria-expanded'), 'false')
+  assert.equal(next.toggle.getAttribute('aria-expanded'), 'false')
+  assert.equal(runtime.trackedCount, 0)
+  runtime.dispose()
+
+  // An attribute change is also a valid turn-end signal on hosts that clear
+  // the marker in place; the observer must retain data-chat-running in its
+  // attributeFilter for this path to reach the runtime.
+  const second = makeFakeDom()
+  const status = new FakeElement('div', { 'data-chat-running': 'true' }, second.document)
+  second.document.body.append(status)
+  const row = second.makeRow({ 'data-variant': 'think', 'data-state': 'running' })
+  const secondRuntime = createAutoDisclosureRuntime({
+    document: second.document, MutationObserver: second.FakeMutationObserver, enabled: true, now: () => 140000,
+    defer: (run) => queueMicrotask(run), ...instantSettleEnv(),
+  })
+  await settle()
+  row.root.setAttribute('data-state', 'ok')
+  await settle()
+  assert.equal(row.clicks, 1, 'attribute-marked turns defer collapse too')
+  status.removeAttribute('data-chat-running')
+  await settle()
+  assert.equal(row.clicks, 2, 'clearing the native attribute triggers the turn-end fold')
+  assert.equal(row.toggle.getAttribute('aria-expanded'), 'false')
+  secondRuntime.dispose()
 })
 
 test('startAutoDisclosure follows accepted ui-chat preferences live and unsubscribes on dispose', async () => {
@@ -1429,6 +1613,26 @@ test('startAutoDisclosure follows accepted ui-chat preferences live and unsubscr
   dispose()
   assert.equal(listeners.size, 0, 'dispose drops the native ConfigForm subscription')
   assert.doesNotThrow(() => dispose())
+})
+
+test('startAutoDisclosure fails closed when an optional configForms value is present but malformed', async () => {
+  const { startAutoDisclosure } = loadBundle({ hasDocument: false }).plugin.__internals
+  const settle = async () => { for (let i = 0; i < 240; i++) await Promise.resolve() }
+  for (const configForms of [false, '', 0, {}, { get() { throw new Error('not available') } }]) {
+    const { document, makeRow, FakeMutationObserver } = makeFakeDom()
+    const row = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
+    const dispose = startAutoDisclosure({
+      document, MutationObserver: FakeMutationObserver, enabled: true, now: () => 120000,
+      defer: (run) => queueMicrotask(run), configForms, ...instantSettleEnv(),
+    })
+    await settle()
+    assert.equal(row.toggle.getAttribute('aria-expanded'), 'true', 'expansion still works with a malformed service')
+    row.root.setAttribute('data-state', 'ok')
+    await settle()
+    assert.equal(row.clicks, 1, `a malformed configForms value ${JSON.stringify(configForms)} must not permit auto-collapse`)
+    assert.equal(row.toggle.getAttribute('aria-expanded'), 'true')
+    dispose()
+  }
 })
 
 test('apply obtains configForms and hands it to the auto-disclosure observer for its lifetime', () => {

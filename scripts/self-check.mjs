@@ -71,16 +71,22 @@ expect(pkg.exports?.['./locale/*.json'] === './locale/*.json', 'exports "./local
 // --- plugin manager metadata: locale and icon ---------------------------------
 const localeDir = join(root, 'locale')
 const localeFiles = (await readdir(localeDir)).filter((name) => name.endsWith('.json')).sort()
+const localeMeta = {}
 expect(localeFiles.join(',') === 'en.json,zh.json', `locale/ must ship en.json and zh.json, found: ${localeFiles.join(',') || 'none'}`)
 for (const name of localeFiles) {
   try {
     const meta = JSON.parse(await readFile(join(localeDir, name), 'utf8'))?.meta
+    localeMeta[name] = meta
     expect(typeof meta?.title === 'string' && meta.title.trim() !== '', `locale/${name} must define a non-empty meta.title`)
     expect(typeof meta?.description === 'string' && meta.description.trim() !== '', `locale/${name} must define a non-empty meta.description`)
   } catch (error) {
     expect(false, `locale/${name} is not valid JSON: ${error.message}`)
   }
 }
+expect(
+  localeMeta['en.json']?.description === pkg.description,
+  'package.json description must match locale/en.json so plugin listings cannot drift',
+)
 
 const icon = await readFile(join(root, 'icon.svg'), 'utf8')
 expect(/<svg[\s>]/.test(icon), 'icon.svg must contain an <svg> element')

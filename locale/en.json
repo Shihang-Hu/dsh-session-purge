@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Session cleanup",
-    "description": "Purge sessions (log, projection cache, workspace accounting, temp outputs, subagent cascade) or redact secrets inside session logs in place; grouped by workspace in Settings, with a batch delete for all archived sessions (independent of the current search/filter). At the bottom of the Session cleanup panel it also offers a Conversation display switch that auto-expands running reasoning rows and the live step-group headers needed to expose their reasoning, then auto-collapses only what it expanded when the native Work details setting is not Verbose and When to Collapse Work Details is On completion; under Verbose or On next message it only expands and leaves auto-collapse to the host's timing (manual actions win; on by default); tool-call cards are never auto-expanded, auto-collapsed or tracked."
+    "description": "Permanently purge sessions by workspace or redact logs in place, with batch cleanup for archived sessions and automatic expansion of running reasoning and step groups."
   }
 }

@@ -74,8 +74,8 @@ function makeLocale(active) {
   }
 }
 
-/** Context stub for `apply`: slot capture, locale/config lookup, and Cordis effect plumbing. */
-function applyContext(locale, { configForms } = {}) {
+/** Context stub for `apply`: slot capture, service lookup, and Cordis effect plumbing. */
+function applyContext(locale) {
   const injected = []
   const registered = []
   const effects = []
@@ -84,7 +84,6 @@ function applyContext(locale, { configForms } = {}) {
     get: (name) => {
       requested.push(name)
       if (name === 'locale') return locale
-      if (name === 'configForms') return configForms
       return undefined
     },
     effect: (callback, label) => {
@@ -731,38 +730,36 @@ test('the panel follows the interface language for copy and summaries', () => {
   assert.equal(zh.DYN.zh.rowDetail('s1', null), 'id：s1')
 })
 
-test('auto disclosure only expands active collapsed candidates with throttled, capped retries', () => {
-  const { autoDisclosureAction } = loadBundle().plugin.__internals
-  const at = (patch) => autoDisclosureAction({
+test('auto disclosure eligibility is limited to active collapsed retries inside the throttle and budget', () => {
+  const { autoDisclosureShouldExpand } = loadBundle().plugin.__internals
+  const at = (patch) => autoDisclosureShouldExpand({
     state: 'running', expanded: false,
     attempts: 0, lastAttemptAt: -Infinity, now: 5000,
     ...patch,
   })
 
-  // Active + collapsed expands; an already open or settled row is left alone.
-  assert.equal(at({}), 'expand')
-  assert.equal(at({ state: 'preparing' }), 'expand')
-  assert.equal(at({ expanded: true }), null, 'an already open running row is left alone')
+  // Active + collapsed qualifies; an already open or settled row is left alone.
+  assert.equal(at({}), true)
+  assert.equal(at({ state: 'preparing' }), true)
+  assert.equal(at({ expanded: true }), false, 'an already open running row is left alone')
   for (const state of ['ok', 'error', 'stopped']) {
-    assert.equal(at({ state }), null, `${state} never expands`)
-    assert.equal(at({ state, expanded: true }), null, `${state} is never collapsed by the plugin`)
+    assert.equal(at({ state }), false, `${state} never expands`)
+    assert.equal(at({ state, expanded: true }), false, `${state} is never acted on`)
   }
-  // Obsolete ownership or action fields cannot revive collapsing.
-  assert.equal(at({ owned: true, lastAction: 'collapse' }), 'expand')
-  assert.equal(at({ state: 'ok', expanded: true, owned: true, lastAction: 'expand' }), null)
 
   // Unknown state, malformed expanded and unusable attempt counts never act.
-  assert.equal(at({ state: 'mystery' }), null)
-  assert.equal(at({ state: undefined }), null)
-  assert.equal(at({ expanded: null }), null)
-  assert.equal(autoDisclosureAction(), null)
-  for (const attempts of [3, 4, -1, NaN, 'many']) assert.equal(at({ attempts }), null)
-  assert.equal(at({ attempts: 2 }), 'expand', 'the third attempt is still allowed')
+  assert.equal(at({ state: 'mystery' }), false)
+  assert.equal(at({ state: undefined }), false)
+  assert.equal(at({ expanded: null }), false)
+  assert.equal(at({ now: NaN }), false)
+  assert.equal(autoDisclosureShouldExpand(), false)
+  for (const attempts of [3, 4, -1, NaN, 'many']) assert.equal(at({ attempts }), false)
+  assert.equal(at({ attempts: 2 }), true, 'the third attempt is still allowed')
 
-  assert.equal(at({ lastAttemptAt: 4800 }), null, 'expand is not retried within 1 s')
-  assert.equal(at({ lastAttemptAt: 4000 }), 'expand', 'the one-second boundary is inclusive')
-  assert.equal(at({ lastAttemptAt: 3999 }), 'expand', 'later retries are allowed')
-  assert.equal(autoDisclosureAction({ state: 'running', expanded: false, attempts: 0, lastAttemptAt: 4200, now: 5000, minIntervalMs: 500 }), 'expand')
+  assert.equal(at({ lastAttemptAt: 4800 }), false, 'a click is not retried within 1 s')
+  assert.equal(at({ lastAttemptAt: 4000 }), true, 'the one-second boundary is inclusive')
+  assert.equal(at({ lastAttemptAt: 3999 }), true, 'later retries are allowed')
+  assert.equal(autoDisclosureShouldExpand({ state: 'running', expanded: false, attempts: 0, lastAttemptAt: 4200, now: 5000, minIntervalMs: 500 }), true)
 })
 
 test('the auto-disclosure preference defaults on and stores only 1/0 under its own key', () => {
@@ -913,7 +910,7 @@ test('the display switch drives the runtime through the preference setter and it
   assert.equal(setAutoDisclosureEnabled(false), false)
   row.root.setAttribute('data-state', 'ok')
   await settle()
-  assert.equal(row.toggle.getAttribute('aria-expanded'), 'true', 'turning the preference off stops automatic collapse immediately')
+  assert.equal(row.toggle.getAttribute('aria-expanded'), 'true', 'turning the preference off stops automatic action without touching the open row')
   assert.equal(row.clicks, 1)
 
   // The effect disposer unregisters the watcher as well as disposing the runtime.
@@ -958,7 +955,6 @@ function makeFakeDom() {
       this.parentNode = null
       this.ownerDocument = document
       this.onClick = null
-      this.disabled = false
       this.focusCalls = []
       this.blurCalls = 0
       this.scrollCalls = 0
@@ -990,6 +986,17 @@ function makeFakeDom() {
       this.ownerDocument.childrenChanged(this, [], [child])
       return child
     }
+    replaceChildren(...next) {
+      const removed = this.children.slice()
+      for (const child of removed) child.parentNode = null
+      this.children = []
+      for (const child of next) {
+        child.parentNode = this
+        this.children.push(child)
+      }
+      this.ownerDocument.childrenChanged(this, next, removed)
+      return this
+    }
     matches(selector) { return matches(this, selector) }
     closest(selector) {
       let node = this
@@ -1009,6 +1016,15 @@ function makeFakeDom() {
       for (let current = node; current; current = current.parentNode) if (current === this) return true
       return false
     }
+    // HTML buttons reflect `disabled` through the attribute, so setting the
+    // property notifies the same MutationObserver. Other elements only get an
+    // expando, as in a browser.
+    get disabled() { return this.tagName === 'BUTTON' ? this.hasAttribute('disabled') : this._disabledProp === true }
+    set disabled(value) {
+      if (this.tagName !== 'BUTTON') { this._disabledProp = value === true; return }
+      if (value === true) this.setAttribute('disabled', '')
+      else this.removeAttribute('disabled')
+    }
     click() {
       const event = {
         type: 'click', target: this, currentTarget: this, defaultPrevented: false, _stopped: false,
@@ -1016,11 +1032,17 @@ function makeFakeDom() {
         stopPropagation() { this._stopped = true },
       }
       this.ownerDocument.dispatchPhase('click', event, true)
-      if (!event._stopped) this.onClick?.(event)
+      const failures = []
+      if (!event._stopped) {
+        // Browser event dispatch reports listener exceptions and keeps
+        // dispatching; they do not propagate out of HTMLElement.click().
+        try { this.onClick?.(event) } catch (error) { failures.push(error) }
+      }
       if (!event._stopped) {
         event.currentTarget = this.ownerDocument
         this.ownerDocument.dispatchPhase('click', event, false)
       }
+      for (const error of failures) this.ownerDocument.reportedErrors.push(error)
     }
     focus(options) {
       this.focusCalls.push(options)
@@ -1045,6 +1067,7 @@ function makeFakeDom() {
       this.body = null
       this.documentElement = null
       this.activeElement = null
+      this.reportedErrors = []
     }
     addEventListener(type, listener, capture) {
       const key = `${type}:${capture === true}`
@@ -1136,10 +1159,6 @@ function makeFakeDom() {
     const row = { root, toggle, clicks: 0 }
     const setExpanded = (expanded) => {
       toggle.setAttribute('aria-expanded', expanded ? 'true' : 'false')
-      if (attributes['data-variant'] === 'think') {
-        if (expanded) root.setAttribute('data-expanded', '')
-        else root.removeAttribute('data-expanded')
-      }
     }
     row.setExpanded = setExpanded
     toggle.onClick = () => {
@@ -1310,6 +1329,29 @@ test('the default settle window delays first expansion of active Think rows and 
   runtime.dispose()
 })
 
+test('eligible mutations during the settle window keep the original one-shot deadline', async () => {
+  const fixture = makeRuntime({ enabled: true, expandDelayMs: 800 })
+  const { makeRow, runtime, clock, timers } = fixture
+  await flushMicrotasks()
+  const row = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
+  await flushMicrotasks()
+  assert.equal(timers.length, 1)
+  assert.equal(timers[0].due, clock.now + 800)
+
+  await elapse(fixture, 300)
+  row.root.setAttribute('data-state', 'preparing')
+  await flushMicrotasks()
+  assert.equal(timers.length, 1, 'the existing request keeps its single timer')
+  assert.equal(row.clicks, 0)
+  await elapse(fixture, 499)
+  assert.equal(row.clicks, 0)
+  await elapse(fixture, 1)
+  assert.equal(row.clicks, 1, 'repeated observations do not push the deadline out')
+  assert.equal(row.toggle.getAttribute('aria-expanded'), 'true')
+  assert.equal(runtime.trackedCount, 0)
+  runtime.dispose()
+})
+
 test('removing and reattaching the same row in one task cancels the old timer and starts a full window', async () => {
   const fixture = makeRuntime({ enabled: true, expandDelayMs: 800 })
   const { document, makeRow, runtime, clock, timers } = fixture
@@ -1332,6 +1374,113 @@ test('removing and reattaching the same row in one task cancels the old timer an
   await elapse(fixture, 799)
   assert.equal(row.clicks, 0, 'the old due time does not revive after reattachment')
   assert.equal(runtime.trackedCount, 1)
+  await elapse(fixture, 1)
+  assert.equal(row.clicks, 1)
+  assert.equal(row.toggle.getAttribute('aria-expanded'), 'true')
+  assert.equal(runtime.trackedCount, 0)
+  runtime.dispose()
+})
+
+test('reattaching a temporarily invalid row still cancels its old timer and restarts the full window', async () => {
+  const fixture = makeRuntime({ enabled: true, expandDelayMs: 800 })
+  const { document, makeRow, runtime, clock, timers } = fixture
+  await flushMicrotasks()
+  const row = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
+  await flushMicrotasks()
+  const old = timers[0]
+  assert.equal(old.due, clock.now + 800)
+  await elapse(fixture, 300)
+
+  // Shape is not a candidate when the batched observer callback runs: the
+  // detached attribute removal is not observed, and the row is reattached
+  // without data-state. Removal must still release the tracked row by identity.
+  document.body.removeChild(row.root)
+  row.root.removeAttribute('data-state')
+  document.body.append(row.root)
+  await flushMicrotasks()
+  assert.equal(old.cancelled, true, 'removal record releases tracked rows even when their shape no longer matches')
+  assert.equal(runtime.trackedCount, 0)
+  assert.equal(timers.length, 1)
+  assert.equal(row.clicks, 0)
+
+  clock.now += 100
+  row.root.setAttribute('data-state', 'running')
+  await flushMicrotasks()
+  assert.equal(timers.length, 2)
+  const fresh = timers[1]
+  assert.equal(fresh.due, clock.now + 800, 'eligibility regained after reattachment starts a complete fresh window')
+  await elapse(fixture, 399)
+  await elapse(fixture, 1)
+  assert.equal(row.clicks, 0, 'the old deadline no longer dispatches')
+  old.run()
+  await flushMicrotasks()
+  assert.equal(row.clicks, 0, 'an already-queued old callback is rejected by entry identity')
+  await elapse(fixture, 399)
+  assert.equal(row.clicks, 0)
+  await elapse(fixture, 1)
+  assert.equal(row.clicks, 1)
+  assert.equal(row.toggle.getAttribute('aria-expanded'), 'true')
+  assert.equal(runtime.trackedCount, 0)
+  runtime.dispose()
+})
+
+test('a cancelled settle callback that was already queued cannot touch the fresh request', async () => {
+  const fixture = makeRuntime({ enabled: true, expandDelayMs: 800 })
+  const { document, makeRow, runtime, clock, timers } = fixture
+  await flushMicrotasks()
+  const row = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
+  await flushMicrotasks()
+  const stale = timers[0]
+  await elapse(fixture, 300)
+
+  document.body.removeChild(row.root)
+  document.body.append(row.root)
+  await flushMicrotasks()
+  assert.equal(stale.cancelled, true)
+  assert.equal(timers.length, 2)
+  const fresh = timers[1]
+  assert.equal(fresh.due, clock.now + 800)
+
+  // clearTimeout cannot retract a callback already queued in the task queue.
+  stale.run()
+  await flushMicrotasks()
+  assert.equal(row.clicks, 0)
+  assert.equal(fresh.cancelled, false, 'the stale callback did not cancel the new timer')
+  assert.equal(runtime.trackedCount, 1)
+  await elapse(fixture, 799)
+  assert.equal(row.clicks, 0)
+  await elapse(fixture, 1)
+  assert.equal(row.clicks, 1)
+  assert.equal(row.toggle.getAttribute('aria-expanded'), 'true')
+  runtime.dispose()
+})
+
+test('one childList record listing the same row as removed and added keeps its fresh request', async () => {
+  const fixture = makeRuntime({ enabled: true, expandDelayMs: 800 })
+  const { document, makeRow, FakeElement, runtime, clock, timers } = fixture
+  await flushMicrotasks()
+  const container = new FakeElement('div', {}, document)
+  document.body.append(container)
+  await flushMicrotasks()
+  const row = makeRow({ 'data-variant': 'think', 'data-state': 'running' }, { parent: container })
+  await flushMicrotasks()
+  const old = timers[0]
+  assert.equal(old.due, clock.now + 800)
+  await elapse(fixture, 300)
+
+  // DOM replace-all with an existing child yields one record with the node in
+  // both lists. Removals must be processed first so the addition survives.
+  container.replaceChildren(row.root)
+  await flushMicrotasks()
+  assert.equal(old.cancelled, true)
+  assert.equal(runtime.trackedCount, 1)
+  assert.equal(timers.length, 2)
+  assert.equal(timers[1].due, clock.now + 800)
+  old.run()
+  await flushMicrotasks()
+  assert.equal(row.clicks, 0)
+  await elapse(fixture, 799)
+  assert.equal(row.clicks, 0)
   await elapse(fixture, 1)
   assert.equal(row.clicks, 1)
   assert.equal(row.toggle.getAttribute('aria-expanded'), 'true')
@@ -1528,23 +1677,37 @@ test('retries of an unconfirmed expansion are throttled to one second and stop a
 })
 
 test('a disabled control does not consume the retry budget and a late host commit starts fresh work after a later fold', async () => {
-  const { makeRow, runtime, clock } = makeRuntime({ enabled: true })
+  const fixture = makeRuntime({ enabled: true, expandDelayMs: 800 })
+  const { makeRow, runtime, clock, timers } = fixture
   await flushMicrotasks()
 
-  const disabled = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
+  const disabled = makeRow({ 'data-variant': 'think', 'data-state': 'running' }, { buttonToggle: true })
   disabled.toggle.disabled = true
   await flushMicrotasks()
+  assert.equal(timers.length, 1)
+  assert.equal(timers[0].due, clock.now + 800)
   assert.equal(disabled.clicks, 0)
-  assert.equal(runtime.trackedCount, 0, 'a click that was never dispatched leaves no tracked entry')
+  await elapse(fixture, 800)
+  assert.equal(disabled.clicks, 0)
+  assert.equal(runtime.trackedCount, 0, 'a disabled control at expiry consumes no budget and leaves no tracked entry')
   disabled.toggle.disabled = false
-  disabled.root.setAttribute('data-state', 'preparing')
   await flushMicrotasks()
+  assert.equal(timers.length, 2)
+  assert.equal(timers[1].due, clock.now + 800, 'removing disabled alone starts a complete fresh settle window')
+  assert.equal(disabled.clicks, 0)
+  await elapse(fixture, 799)
+  assert.equal(disabled.clicks, 0)
+  await elapse(fixture, 1)
   assert.equal(disabled.clicks, 1)
   assert.equal(disabled.toggle.getAttribute('aria-expanded'), 'true')
 
   const late = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
   late.toggle.onClick = () => { late.clicks += 1 }
   await flushMicrotasks()
+  assert.equal(timers.length, 3)
+  assert.equal(timers[2].due, clock.now + 800)
+  assert.equal(late.clicks, 0)
+  await elapse(fixture, 800)
   assert.equal(late.clicks, 1)
   clock.now += 1000
   late.root.setAttribute('data-state', 'preparing')
@@ -1558,8 +1721,12 @@ test('a disabled control does not consume the retry budget and a late host commi
 
   late.setExpanded(false)
   await flushMicrotasks()
-  assert.equal(late.clicks, 3, 'folding an active row after confirmation is a fresh expansion request with a fresh budget')
+  assert.equal(late.clicks, 2, 'folding an active row after confirmation waits like any fresh request')
   assert.equal(runtime.trackedCount, 1, 'the new request is unconfirmed until the host commits it')
+  assert.equal(timers.length, 4)
+  assert.equal(timers[3].due, clock.now + 800, 'the fresh request gets a full settle window and fresh budget')
+  await elapse(fixture, 800)
+  assert.equal(late.clicks, 3)
   late.setExpanded(true)
   await flushMicrotasks()
   assert.equal(runtime.trackedCount, 0)
@@ -1761,6 +1928,22 @@ test('losing a candidate or control contract releases tracked rows immediately',
   runtime.dispose()
 })
 
+test('removing the step-process marker releases its tracked group immediately', async () => {
+  const { makeGroup, runtime } = makeRuntime({ enabled: true })
+  await flushMicrotasks()
+  const group = makeGroup({ live: true })
+  group.button.onClick = () => { group.clicks += 1 }
+  await flushMicrotasks()
+  assert.equal(group.clicks, 1)
+  assert.equal(runtime.trackedCount, 1)
+
+  group.root.removeAttribute('data-step-process')
+  await flushMicrotasks()
+  assert.equal(runtime.trackedCount, 0, 'losing the group marker is observed, not left pending')
+  assert.equal(group.clicks, 1)
+  runtime.dispose()
+})
+
 test('removing a row or a whole detached wrapper releases its tracked state', async () => {
   const { document, makeRow, FakeElement, runtime } = makeRuntime({ enabled: false })
   const wrapper = new FakeElement('div', {}, document)
@@ -1789,7 +1972,7 @@ test('removing a row or a whole detached wrapper releases its tracked state', as
 })
 
 test('Think rows are not pre-focused; automatic clicks restore reading focus after host focus moves or throws', async () => {
-  const { document, makeRow, FakeElement, runtime } = makeRuntime({ enabled: false })
+  const { document, makeRow, FakeElement, runtime, clock } = makeRuntime({ enabled: false })
   const reader = new FakeElement('button', {}, document)
   document.body.append(reader)
   reader.focus()
@@ -1819,7 +2002,53 @@ test('Think rows are not pre-focused; automatic clicks restore reading focus aft
   assert.equal(throwing.clicks, 1)
   assert.equal(throwing.toggle.getAttribute('aria-expanded'), 'false')
   assert.equal(document.activeElement, reader, 'restoration still runs in finally after the host throws')
-  assert.equal(runtime.trackedCount, 0, 'a throwing click did not dispatch, so no retry state remains')
+  assert.equal(document.reportedErrors.length, 1, 'the browser reports the failing host handler')
+  assert.equal(runtime.trackedCount, 1, 'click() returned normally, so the unconfirmed dispatch still consumes budget')
+  clock.now += 999
+  throwing.root.setAttribute('data-state', 'preparing')
+  await flushMicrotasks()
+  assert.equal(throwing.clicks, 1, 'the reported exception still throttles the next dispatch for one second')
+  clock.now += 1
+  throwing.root.setAttribute('data-state', 'running')
+  await flushMicrotasks()
+  assert.equal(throwing.clicks, 2, 'a later observed mutation retries after the throttle')
+  assert.equal(document.reportedErrors.length, 2)
+  assert.equal(runtime.trackedCount, 1, 'the second unconfirmed dispatch keeps its remaining budget')
+  runtime.dispose()
+})
+
+test('a synchronous throw from click() itself rolls back the dispatch and starts a fresh settle window', async () => {
+  const fixture = makeRuntime({ enabled: false, expandDelayMs: 800 })
+  const { document, makeRow, FakeElement, runtime, clock, timers } = fixture
+  await flushMicrotasks()
+  const reader = new FakeElement('button', {}, document)
+  document.body.append(reader)
+  reader.focus()
+  runtime.setEnabled(true)
+  await flushMicrotasks()
+
+  const row = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
+  await flushMicrotasks()
+  assert.equal(timers.length, 1)
+  row.toggle.click = () => {
+    row.toggle.focus()
+    throw new Error('click invocation itself is unavailable')
+  }
+  await elapse(fixture, 800)
+  assert.equal(runtime.trackedCount, 0, 'an invocation that never dispatched leaves no retry state')
+  assert.equal(document.reportedErrors.length, 0, 'the throw is caught by the automatic click wrapper')
+  assert.equal(document.activeElement, reader, 'focus restoration still runs for a throwing click()')
+
+  delete row.toggle.click
+  row.root.setAttribute('data-state', 'preparing')
+  await flushMicrotasks()
+  assert.equal(timers.length, 2)
+  assert.equal(timers[1].due, clock.now + 800, 'the replacement request gets a full settle window')
+  await elapse(fixture, 799)
+  assert.equal(row.clicks, 0)
+  await elapse(fixture, 1)
+  assert.equal(row.clicks, 1)
+  assert.equal(row.toggle.getAttribute('aria-expanded'), 'true')
   runtime.dispose()
 })
 
@@ -1851,7 +2080,8 @@ test('step-group headers are pre-focused without scrolling and focus is restored
   assert.equal(broken.clicks, 1)
   assert.equal(broken.button.scrollCalls, 0, 'even a throwing handler never scrolls the pre-focused header')
   assert.equal(document.activeElement, reader, 'focus restoration runs in finally')
-  assert.equal(runtime.trackedCount, 0)
+  assert.equal(document.reportedErrors.length, 1, 'the browser reports the failing group handler')
+  assert.equal(runtime.trackedCount, 1, 'the group dispatch still counts because click() returned normally')
   runtime.dispose()
 })
 

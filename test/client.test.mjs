@@ -895,6 +895,7 @@ test('the display switch drives the runtime through the preference setter and it
   // Starts from the module preference the checkbox just stored: off.
   const dispose = startAutoDisclosure({
     document, MutationObserver: FakeMutationObserver, now: () => clock, defer: (run) => queueMicrotask(run),
+    expandDelayMs: 0,
   })
   const row = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
   await settle()
@@ -1071,7 +1072,15 @@ function makeFakeDom() {
   }
 
   class FakeMutationObserver {
-    constructor(callback) { this.callback = callback; this.active = false; this.target = null; this.options = null; this.document = null }
+    constructor(callback) {
+      this.callback = callback
+      this.active = false
+      this.target = null
+      this.options = null
+      this.document = null
+      this.queue = []
+      this.deliveryScheduled = false
+    }
     observe(target, options) {
       this.target = target
       this.options = options
@@ -1079,12 +1088,25 @@ function makeFakeDom() {
       this.document.observer = this
       this.active = true
     }
-    disconnect() { this.active = false; if (this.document?.observer === this) this.document.observer = null }
+    disconnect() {
+      this.active = false
+      this.queue.length = 0
+      if (this.document?.observer === this) this.document.observer = null
+    }
     record(record) {
       if (!this.active) return
       const filter = this.options?.attributeFilter
       if (record.type === 'attributes' && Array.isArray(filter) && !filter.includes(record.attributeName)) return
-      this.callback([record], this)
+      this.queue.push(record)
+      if (this.deliveryScheduled) return
+      this.deliveryScheduled = true
+      // Real MutationObserver callbacks are batched microtasks and run after
+      // the whole synchronous DOM operation has finished.
+      queueMicrotask(() => {
+        this.deliveryScheduled = false
+        if (!this.active || this.queue.length === 0) return
+        this.callback(this.queue.splice(0), this)
+      })
     }
   }
 
@@ -1182,14 +1204,35 @@ function makeRuntime(options = {}) {
   const dom = makeFakeDom()
   const { createAutoDisclosureRuntime } = loadBundle({ hasDocument: false }).plugin.__internals
   const clock = { now: 10000 }
+  const timers = []
+  let timerId = 0
   const runtime = createAutoDisclosureRuntime({
     document: dom.document,
     MutationObserver: dom.FakeMutationObserver,
     now: () => clock.now,
     defer: (run) => queueMicrotask(run),
+    expandDelayMs: 0,
+    scheduleTimer: (run, ms) => {
+      const timer = { id: ++timerId, due: clock.now + ms, cancelled: false, run }
+      timers.push(timer)
+      return timer
+    },
+    cancelTimer: (timer) => { if (timer) timer.cancelled = true },
     ...options,
   })
-  return { ...dom, runtime, clock }
+  return { ...dom, runtime, clock, timers }
+}
+
+/** Advance the fake clock and fire due expansion timers once. */
+async function elapse(fixture, ms) {
+  fixture.clock.now += ms
+  for (let index = 0; index < fixture.timers.length; index++) {
+    const timer = fixture.timers[index]
+    if (timer.cancelled || timer.due > fixture.clock.now) continue
+    timer.cancelled = true
+    timer.run()
+  }
+  await flushMicrotasks()
 }
 
 test('apply starts the expansion runtime without consulting optional native settings', () => {
@@ -1238,6 +1281,199 @@ test('runtime expands active collapsed Think rows once and never closes them', a
   await flushMicrotasks()
   assert.equal(running.clicks, 1, 'the plugin does not reopen a settled row or close anything itself')
   assert.equal(running.toggle.getAttribute('aria-expanded'), 'false')
+  runtime.dispose()
+})
+
+test('the default settle window delays first expansion of active Think rows and live step groups', async () => {
+  const fixture = makeRuntime({ enabled: true, expandDelayMs: undefined })
+  const { makeRow, makeGroup, runtime, clock, timers } = fixture
+  await flushMicrotasks()
+  const row = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
+  const group = makeGroup({ live: true })
+  await flushMicrotasks()
+  assert.equal(timers.length, 2, 'each eligible control waits for its own timer')
+  assert.deepEqual(timers.map((timer) => timer.due), [clock.now + 800, clock.now + 800])
+  assert.equal(row.clicks, 0)
+  assert.equal(group.clicks, 0)
+  assert.equal(runtime.trackedCount, 2, 'scheduled requests are still tracked before dispatch')
+
+  await elapse(fixture, 799)
+  assert.equal(row.clicks, 0, 'microtasks alone do not bypass the settle window')
+  assert.equal(group.clicks, 0)
+  assert.equal(runtime.trackedCount, 2)
+  await elapse(fixture, 1)
+  assert.equal(row.clicks, 1)
+  assert.equal(group.clicks, 1)
+  assert.equal(row.toggle.getAttribute('aria-expanded'), 'true')
+  assert.equal(group.button.getAttribute('aria-expanded'), 'true')
+  assert.equal(runtime.trackedCount, 0, 'both delayed dispatches confirm and release')
+  runtime.dispose()
+})
+
+test('removing and reattaching the same row in one task cancels the old timer and starts a full window', async () => {
+  const fixture = makeRuntime({ enabled: true, expandDelayMs: 800 })
+  const { document, makeRow, runtime, clock, timers } = fixture
+  await flushMicrotasks()
+  const row = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
+  await flushMicrotasks()
+  assert.equal(timers.length, 1)
+  const original = timers[0]
+  await elapse(fixture, 300)
+  // A real MutationObserver delivers both records in one later microtask, when
+  // the node is already connected again. Removal must still cancel its timer.
+  document.body.removeChild(row.root)
+  document.body.append(row.root)
+  await flushMicrotasks()
+  assert.equal(original.cancelled, true, 'the removal record releases the original scheduled request')
+  assert.equal(row.clicks, 0)
+  assert.equal(runtime.trackedCount, 1, 'the addition record establishes one fresh request')
+  assert.equal(timers.length, 2)
+  assert.equal(timers[1].due, clock.now + 800, 'the full window starts at the observed reattachment')
+  await elapse(fixture, 799)
+  assert.equal(row.clicks, 0, 'the old due time does not revive after reattachment')
+  assert.equal(runtime.trackedCount, 1)
+  await elapse(fixture, 1)
+  assert.equal(row.clicks, 1)
+  assert.equal(row.toggle.getAttribute('aria-expanded'), 'true')
+  assert.equal(runtime.trackedCount, 0)
+  runtime.dispose()
+})
+
+test('production setTimeout honors the settle window and dispose cancels its pending timer', async () => {
+  const fixture = makeRuntime({
+    enabled: true,
+    expandDelayMs: 20,
+    now: undefined,
+    scheduleTimer: undefined,
+    cancelTimer: undefined,
+  })
+  const { makeRow, runtime } = fixture
+  await flushMicrotasks()
+  const row = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
+  await flushMicrotasks()
+  assert.equal(row.clicks, 0)
+  assert.equal(runtime.trackedCount, 1)
+  await new Promise((resolve) => setTimeout(resolve, 60))
+  await flushMicrotasks()
+  assert.equal(row.clicks, 1, 'the default scheduler dispatches only after the real delay')
+  assert.equal(row.toggle.getAttribute('aria-expanded'), 'true')
+  assert.equal(runtime.trackedCount, 0)
+
+  const pending = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
+  await flushMicrotasks()
+  assert.equal(runtime.trackedCount, 1)
+  runtime.dispose()
+  await new Promise((resolve) => setTimeout(resolve, 60))
+  await flushMicrotasks()
+  assert.equal(pending.clicks, 0, 'dispose clears the pending production timeout')
+  assert.equal(pending.toggle.getAttribute('aria-expanded'), 'false')
+  assert.equal(runtime.trackedCount, 0)
+})
+
+test('unconfirmed delayed dispatches keep the throttle and three-attempt cap', async () => {
+  const fixture = makeRuntime({ enabled: true, expandDelayMs: 800 })
+  const { makeRow, runtime, clock } = fixture
+  await flushMicrotasks()
+  const row = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
+  row.toggle.onClick = () => { row.clicks += 1 }
+  await flushMicrotasks()
+  assert.equal(row.clicks, 0, 'a silent host does not make the pending request dispatch early')
+  await elapse(fixture, 800)
+  assert.equal(row.clicks, 1)
+  assert.equal(runtime.trackedCount, 1)
+  for (const expected of [2, 3]) {
+    clock.now += 999
+    row.root.setAttribute('data-state', 'preparing')
+    await flushMicrotasks()
+    assert.equal(row.clicks, expected - 1, 'the settle dispatch counts as the first attempt')
+    clock.now += 1
+    row.root.setAttribute('data-state', 'running')
+    await flushMicrotasks()
+    assert.equal(row.clicks, expected, 'later attempts use the normal one-second throttle')
+  }
+  assert.equal(runtime.trackedCount, 0, 'the third unconfirmed attempt is still terminal')
+  runtime.dispose()
+})
+
+test('a fresh active fold waits again, and manual activation cancels its scheduled expansion', async () => {
+  const fixture = makeRuntime({ enabled: true, expandDelayMs: 800 })
+  const { makeRow, runtime, clock, timers } = fixture
+  await flushMicrotasks()
+  const row = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
+  await flushMicrotasks()
+  assert.equal(timers.length, 1)
+  await elapse(fixture, 800)
+  assert.equal(row.clicks, 1)
+  assert.equal(runtime.trackedCount, 0)
+
+  row.setExpanded(false)
+  await flushMicrotasks()
+  assert.equal(row.clicks, 1, 'host folding an active row is not answered synchronously')
+  assert.equal(runtime.trackedCount, 1)
+  assert.equal(timers.length, 2)
+  assert.equal(timers[1].due, clock.now + 800, 'a fresh request gets a full settle window')
+  const scheduled = timers[1]
+  row.toggle.click()
+  assert.equal(row.clicks, 2, 'the reader opens the row and is not answered by a timer')
+  assert.equal(row.toggle.getAttribute('aria-expanded'), 'true')
+  assert.equal(scheduled.cancelled, true)
+  assert.equal(runtime.trackedCount, 0)
+  await elapse(fixture, 800)
+  assert.equal(row.clicks, 2, 'the cancelled expansion never fires later')
+  assert.equal(row.toggle.getAttribute('aria-expanded'), 'true')
+  runtime.dispose()
+})
+
+test('host commitment, removal, tool markers and switching off cancel scheduled expansions', async () => {
+  const fixture = makeRuntime({ enabled: true, expandDelayMs: 800 })
+  const { document, makeRow, runtime } = fixture
+  await flushMicrotasks()
+  const committed = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
+  const removed = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
+  const tagged = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
+  const off = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
+  await flushMicrotasks()
+  assert.equal(fixture.timers.length, 4)
+  assert.equal(runtime.trackedCount, 4)
+  committed.setExpanded(true)
+  document.body.removeChild(removed.root)
+  tagged.root.setAttribute('data-tool', '')
+  await flushMicrotasks()
+  assert.equal(runtime.trackedCount, 1, 'only the still-eligible row remains scheduled')
+  runtime.setEnabled(false)
+  assert.equal(runtime.trackedCount, 0)
+  assert.equal(fixture.timers.every((timer) => timer.cancelled), true, 'every released timer is cleared')
+  await elapse(fixture, 800)
+  for (const row of [committed, removed, tagged, off]) assert.equal(row.clicks, 0)
+  assert.equal(committed.toggle.getAttribute('aria-expanded'), 'true')
+  runtime.dispose()
+})
+
+test('an expansion due during IME waits for compositionend and its one post-end macrotask', async () => {
+  const tasks = []
+  const fixture = makeRuntime({
+    enabled: true,
+    expandDelayMs: 800,
+    deferTask: (run) => tasks.push(run),
+  })
+  const { document, makeRow, runtime } = fixture
+  await flushMicrotasks()
+  const row = makeRow({ 'data-variant': 'think', 'data-state': 'running' })
+  await flushMicrotasks()
+  document.dispatch('compositionstart', document.body)
+  await elapse(fixture, 800)
+  assert.equal(row.clicks, 0, 'a due timer must not click during composition')
+  assert.equal(runtime.trackedCount, 1)
+  assert.equal(tasks.length, 0)
+  document.dispatch('compositionend', document.body)
+  await flushMicrotasks()
+  assert.equal(tasks.length, 1)
+  assert.equal(row.clicks, 0, 'compositionend still defers through its macrotask')
+  tasks.shift()()
+  await flushMicrotasks()
+  assert.equal(row.clicks, 1)
+  assert.equal(row.toggle.getAttribute('aria-expanded'), 'true')
+  assert.equal(runtime.trackedCount, 0)
   runtime.dispose()
 })
 
